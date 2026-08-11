@@ -10,13 +10,17 @@ the REAL source sliced out of `app.js` and run under `node` (see
 
 The shim here is `location` + `history` and nothing else: that is the entire
 surface the slice touches. Auto-skips when `node` is not on PATH.
+
+`tests/test_detail_drawer.py` runs this same slice for real inside the drawer
+logic, so the marker names both files -- these tests stay the ones about the
+writer itself.
 """
 
 from __future__ import annotations
 
 from tests.jsrunner import app_js_source, run_node, slice_between
 
-START = "// >>> card-url (sliced by tests/test_card_url.py) >>>"
+START = "// >>> card-url (sliced by tests/test_card_url.py + tests/test_detail_drawer.py) >>>"
 END = "// <<< card-url <<<"
 
 # `URL` and `URLSearchParams` are node globals, so the shim only has to supply

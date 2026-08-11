@@ -49,7 +49,7 @@ function setBoardInUrl(boardId) {
   history.replaceState(null, '', url);
 }
 
-// >>> card-url (sliced by tests/test_card_url.py) >>>
+// >>> card-url (sliced by tests/test_card_url.py + tests/test_detail_drawer.py) >>>
 // Reflect the open card in the URL (?card=<id>), so F5 or a bookmark reopens the
 // drawer instead of dropping you back on the bare board. Same contract as
 // setBoardInUrl: replaceState (no history entry — the drawer is not a page) and
@@ -133,6 +133,7 @@ function renderNav() {
   starToggle.setAttribute('aria-pressed', on ? 'true' : 'false');
 }
 
+// >>> board-select (sliced by tests/test_detail_drawer.py) >>>
 // Switch the rendered board: update state + URL, re-skin the nav, then reload
 // the board and re-point the live stream. No-op for an empty/same selection.
 function selectBoard(boardId) {
@@ -148,6 +149,7 @@ function selectBoard(boardId) {
   loadBoard(boardId);
   initLive(boardId);
 }
+// <<< board-select <<<
 
 // Star/unstar the current board, then re-skin the nav (the board view is
 // unchanged, so no reload).
@@ -779,6 +781,7 @@ async function loadBoard(boardId, { quiet = false } = {}) {
 
 // ── detail drawer (editable, Trello-style) ─────────────────────────
 
+// >>> drawer-state (sliced by tests/test_detail_drawer.py) >>>
 let openCard = null;       // the card dict currently shown in the detail panel
 // True while the drawer belongs to a card — including the load before its dict
 // arrives, which `openCard` alone can't say. The drawer is shared with the
@@ -807,6 +810,7 @@ function closeDetail() {
   detailEl.classList.add('hidden');
   overlayEl.classList.add('hidden');
 }
+// <<< drawer-state <<<
 
 function heading(text) {
   const h = document.createElement('h3');
@@ -1676,6 +1680,7 @@ function commentEl(c) {
   return div;
 }
 
+// >>> detail-open (sliced by tests/test_detail_drawer.py) >>>
 // `fromUrl` marks the boot-time restore of ?card=<id>. That id is whatever was
 // last in the address bar — a card since deleted, one hand-edited to junk, or one
 // belonging to a different board — and none of those deserve an error panel over
@@ -1897,6 +1902,7 @@ async function openDetail(cardId, { fromUrl = false } = {}) {
     detailEl.appendChild(p);
   }
 }
+// <<< detail-open <<<
 
 // ── manage-boards panel (rename / archive / restore / purge) ────────
 // Reuses the detail drawer + overlay as a generic right-side panel. Lists every
@@ -1930,6 +1936,7 @@ async function reloadBoardsNav() {
   }
 }
 
+// >>> manage-open (sliced by tests/test_detail_drawer.py) >>>
 async function openManageBoards() {
   ++detailReqSeq;  // invalidate any in-flight card detail load for this drawer
   closePopover();
@@ -1941,6 +1948,7 @@ async function openManageBoards() {
   detailEl.innerHTML = '<p class="loading">Loading…</p>';
   await renderManagePanel();
 }
+// <<< manage-open <<<
 
 async function renderManagePanel() {
   let boards;
@@ -2157,6 +2165,7 @@ function initLive(boardId) {
 
 // ── boot ───────────────────────────────────────────────────────────
 
+// >>> boot-init (sliced by tests/test_detail_drawer.py) >>>
 async function init() {
   // Wire the topbar controls BEFORE any early return so they work even with zero
   // open boards — the ⚙ manage-boards panel is the only way to restore an
@@ -2196,5 +2205,6 @@ async function init() {
     setStatus('Could not load boards: ' + err.message, true);
   }
 }
+// <<< boot-init <<<
 
 init();
