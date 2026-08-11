@@ -161,14 +161,19 @@ function snapshot(board) {
 
 // Capture on one board, rebuild (as renderBoard does), restore onto the new one.
 // `rebuild` gives the new board different lists; `preset` seeds the rebuilt DOM
-// before the restore runs.
-function roundTrip({ lists, setup, rebuild, preset }) {
+// before the restore runs. `from`/`to` are the board ids renderBoard works with:
+// `from` is what it had drawn (renderedBoardId at capture time), `to` is the
+// board it is drawing now. They match on a plain re-render, which is why they
+// default to one value and every same-board test can ignore them.
+function roundTrip({ lists, setup, rebuild, preset, from = 'B1', to = from }) {
+  renderedBoardId = from;
   boardEl = makeBoard(lists);
   if (setup) setup(boardEl);
   const state = captureBoardState();
   boardEl = makeBoard(rebuild || lists);
   if (preset) preset(boardEl);
-  restoreBoardState(state);
+  restoreBoardState(state, to);
+  renderedBoardId = to;
   return { state, after: snapshot(boardEl) };
 }
 
@@ -363,15 +368,14 @@ out(roundTrip({
     assert got["after"]["scrollLeft"] == 300
 
 
-def test_composer_text_does_not_cross_a_board_switch():
-    """renderBoard captures and restores unconditionally, so a board switch runs
-    a capture of the OLD board against the NEW one. What bounds it is the
-    per-list-id lookup in restoreBoardState: board B has none of board A's list
-    ids, so every composer is dropped.
-
-    NOTE: `scrollLeft` and the add-list composer are keyed on nothing, so they DO
-    carry across. Asserted here descriptively -- this documents today's behaviour,
-    it is not a statement that it is desirable (see the follow-up card).
+def test_no_state_crosses_a_board_switch():
+    """A board switch also goes through renderBoard, so it runs a capture of the
+    OLD board against the NEW one. The composers were bounded by accident (their
+    per-list-id lookup finds nothing, board B having none of board A's list ids),
+    but `scrollLeft` and the add-list composer are keyed on nothing and used to
+    carry: board B opened at board A's offset with board A's half-typed list name
+    loaded -- and a blur submits that, CREATING A LIST ON THE WRONG BOARD. The
+    captured board id is what now drops the whole state.
     """
     got = _state("""
 out(roundTrip({
@@ -383,13 +387,57 @@ out(roundTrip({
     openAddList(b, 'a new list for board A');
   },
   rebuild: ['b1', 'b2'],
+  from: 'A', to: 'B',
 }));
 """)
+    assert got["state"]["boardId"] == "A", "the state records the board it came from"
     assert [c["value"] for c in got["after"]["columns"].values()] == ["", ""]
     assert not any(c["focused"] for c in got["after"]["columns"].values())
-    # Documented current behaviour, not an endorsement:
+    assert got["after"]["scrollLeft"] == 0
+    assert got["after"]["addList"] == {
+        "hidden": True, "placeholderHidden": False, "value": "", "focused": False,
+    }
+
+
+def test_the_same_board_redrawn_keeps_everything():
+    """The mirror of the test above, and the reason it is here: the guard must
+    drop a board SWITCH, not every restore. Same board id, same state, all of it
+    lands -- this is the ordinary live-reload path."""
+    got = _state("""
+out(roundTrip({
+  lists: ['a1', 'a2'],
+  setup: (b) => {
+    composerIn(b, 'a1').value = 'still being typed';
+    composerIn(b, 'a1').focus();
+    b.scrollLeft = 500;
+    cardsIn(b, 'a2').scrollTop = 42;
+    openAddList(b, 'a new list');
+  },
+  from: 'A', to: 'A',
+}));
+""")
+    assert got["after"]["columns"]["a1"]["value"] == "still being typed"
+    assert got["after"]["columns"]["a1"]["focused"] is True
+    assert got["after"]["columns"]["a2"]["scrollTop"] == 42
     assert got["after"]["scrollLeft"] == 500
-    assert got["after"]["addList"]["value"] == "a new list for board A"
+    assert got["after"]["addList"]["value"] == "a new list"
+    assert got["after"]["addList"]["hidden"] is False
+
+
+def test_render_board_is_wired_to_the_guard():
+    """renderBoard sits outside every slice marker, so the guard above can be
+    correct while nothing calls it that way. Cheap source-text guard on the two
+    lines that connect them (same shape as the debounce-constant pin below): the
+    board being drawn is passed to the restore, and only once it is drawn does it
+    become the board on screen.
+    """
+    body = slice_between(
+        app_js_source(), "function renderBoard(data) {", "\n}\n")
+    assert "restoreBoardState(state, data.board.id);" in body
+    assert "renderedBoardId = data.board.id;" in body
+    assert body.index("restoreBoardState(") < body.index("renderedBoardId ="), (
+        "renderedBoardId must be stamped AFTER the restore, or the restore would "
+        "compare the new board against itself and never drop anything")
 
 
 # ------------------------------------------------------------ loadBoard
@@ -401,7 +449,14 @@ let apiCalls = [];
 let apiImpl = null;
 
 function setStatus(msg, isError) { statuses.push([String(msg), !!isError]); }
-function renderBoard(data) { rendered.push(data.board.id); }
+
+// Renders that should blow up before recording anything -- a malformed card, a
+// columnEl edge case. Zero by default, so every other test sees a plain spy.
+let renderThrows = 0;
+function renderBoard(data) {
+  if (renderThrows > 0) { renderThrows--; throw new Error('render boom'); }
+  rendered.push(data.board.id);
+}
 async function api(path) { apiCalls.push(path); return apiImpl(path); }
 
 function deferred() {
@@ -556,6 +611,30 @@ out(report());
     assert got["rendered"] == []
     assert got["statuses"] == [["Load failed: boom", True]]
     assert got["sig"] is None
+
+
+def test_a_render_that_throws_leaves_no_signature_behind():
+    """The signature describes the board as DRAWN, so it is recorded only once
+    renderBoard has returned. Stamped first, a render that threw would leave a
+    signature for a board nobody ever saw: the next quiet reload of that same
+    payload matches it, skips, and the board stays stale AND silent -- and the
+    debounced live refresh is quiet, so that is the common path.
+    """
+    got = _load("""
+apiImpl = () => payload('B1');
+renderThrows = 1;
+await loadBoard('B1', { quiet: true });
+const afterThrow = { rendered: [...rendered], sig: lastBoardSig, statuses: [...statuses] };
+await loadBoard('B1', { quiet: true });
+out({ ...report(), afterThrow });
+""")
+    assert got["afterThrow"]["rendered"] == [], "the render threw before recording"
+    assert got["afterThrow"]["sig"] is None, "no signature for a board never drawn"
+    assert got["afterThrow"]["statuses"] == [["Load failed: render boom", True]]
+    # The regression this guards: the second quiet reload must reach renderBoard
+    # again, not match a signature the failed render left behind.
+    assert got["rendered"] == ["B1"]
+    assert json.loads(got["sig"])["board"]["id"] == "B1"
 
 
 def test_a_failed_load_leaves_the_next_quiet_reload_free_to_redraw():
