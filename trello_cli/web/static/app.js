@@ -615,6 +615,16 @@ function initDragging() {
 // agent's CLI write, can land while you are mid-sentence in "+ Add a card".
 // Losing the text then reads as the app eating your input, which is what made
 // re-sorting a column feel broken.
+//
+// The board id boardEl currently holds, assigned at the END of renderBoard. It
+// is what makes the captured state attributable: a board SWITCH also goes
+// through renderBoard, so a capture of board A would otherwise be restored onto
+// board B. The composers are bounded by their per-list-id lookup, but
+// scrollLeft and the add-list composer are keyed on nothing — board B would
+// open at board A's horizontal offset with board A's half-typed list name in
+// the composer, and a blur submits that, creating the list on the WRONG board.
+let renderedBoardId = null;
+
 function captureBoardState() {
   const composers = {};
   boardEl.querySelectorAll('.composer-input').forEach((input) => {
@@ -635,6 +645,7 @@ function captureBoardState() {
   const addInput = boardEl.querySelector('.add-list-input');
   const addForm = boardEl.querySelector('.add-list-form');
   return {
+    boardId: renderedBoardId,
     composers,
     scrollTops,
     scrollLeft: boardEl.scrollLeft,
@@ -645,7 +656,12 @@ function captureBoardState() {
   };
 }
 
-function restoreBoardState(state) {
+function restoreBoardState(state, boardId) {
+  // State captured from a different board is dropped whole. Half of it would be
+  // dropped anyway (a composer is looked up by list id, and board B has none of
+  // board A's), but the half that is keyed on nothing is the dangerous half —
+  // see renderedBoardId above.
+  if (state.boardId !== boardId) return;
   Object.entries(state.composers).forEach(([listId, s]) => {
     const input = boardEl.querySelector(
       `.column[data-list-id="${listId}"] .composer-input`);
@@ -685,7 +701,8 @@ function renderBoard(data) {
   (data.lists || []).forEach((list) => boardEl.appendChild(columnEl(list, byList[list.id] || [])));
   boardEl.appendChild(addListEl(data.board.id));
   initDragging();
-  restoreBoardState(state);
+  restoreBoardState(state, data.board.id);
+  renderedBoardId = data.board.id;
 }
 
 // Trello-style "Add another list" affordance — a placeholder that swaps to an
@@ -746,9 +763,14 @@ function addListEl(boardId) {
 // board switch/reload calls loadBoard and bumps it; a response whose token is no
 // longer current is stale (the user navigated on) and is dropped before render.
 let boardReqSeq = 0;
-// Serialized payload of the board as currently drawn, so a quiet reload can tell
+// Serialized payload of the board as currently DRAWN, so a quiet reload can tell
 // "nothing actually changed" from "something did". Reset by every render, not
 // just the skipping one, and never used to skip a reload the user asked for.
+// Recorded only once renderBoard has returned: stamping it first would let a
+// render that threw leave a signature for a board nobody ever saw, and the next
+// quiet reload of that same payload would match it and skip — leaving the board
+// stale and silent until something forced a non-quiet reload. The debounced live
+// refresh is quiet, so that is the common path.
 let lastBoardSig = null;
 
 // `quiet` suppresses the status churn for a refresh the user did not ask for
@@ -769,8 +791,8 @@ async function loadBoard(boardId, { quiet = false } = {}) {
     // single-step without ever second-guessing WHOSE change it was.
     const sig = JSON.stringify(data);
     if (quiet && sig === lastBoardSig) return;
-    lastBoardSig = sig;
     renderBoard(data);
+    lastBoardSig = sig;
     if (!quiet) setStatus(data.board.name);
   } catch (err) {
     if (seq !== boardReqSeq) return;
