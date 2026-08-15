@@ -26,6 +26,15 @@ def get_backend() -> Backend:
     if name == "local":
         from .local import LocalBackend
 
+        # Federated only when a process opted in (`serve()`, never the CLI) AND
+        # more than one store is configured — so a single-store server runs
+        # exactly the code it ran before multi-store existed.
+        if config.local_federation_enabled():
+            roots = config.get_local_roots()
+            if len(roots) > 1:
+                from .multilocal import MultiLocalBackend
+
+                return MultiLocalBackend(roots)
         return LocalBackend(config.get_local_root())
     if name == "http":
         from .http import HttpBackend

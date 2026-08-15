@@ -259,6 +259,91 @@ def test_init_on_a_file_path_is_a_clean_error(tmp_path):
     assert "Cannot create local store" in str(e.value)
 
 
+# ── extra store roots (`local_roots`, the webview's federation) ──────
+
+def test_roots_default_to_the_primary_alone(tmp_path):
+    config.set_local_root_override(str(tmp_path / "store"))
+    assert config.get_local_roots() == [str(tmp_path / "store")]
+
+
+def test_extras_follow_the_primary_in_order(tmp_path):
+    config.set_local_root_override(str(tmp_path / "primary"))
+    config.add_local_root(str(tmp_path / "work"))
+    config.add_local_root(str(tmp_path / "archive"))
+    assert config.get_local_roots() == [
+        str(tmp_path / "primary"), str(tmp_path / "work"), str(tmp_path / "archive"),
+    ]
+
+
+def test_adding_the_primary_again_is_a_no_op(tmp_path):
+    """It is already root 0; listing it twice would double every board it holds."""
+    config.set_local_root_override(str(tmp_path / "primary"))
+    assert config.add_local_root(str(tmp_path / "primary")) is False
+    assert config.get_local_roots() == [str(tmp_path / "primary")]
+
+
+def test_a_duplicate_extra_is_not_stored_twice(tmp_path):
+    config.set_local_root_override(str(tmp_path / "primary"))
+    assert config.add_local_root(str(tmp_path / "work")) is True
+    assert config.add_local_root(str(tmp_path / "work")) is False
+    assert config.get_local_roots().count(str(tmp_path / "work")) == 1
+
+
+def test_roots_dedupe_paths_that_name_the_same_folder(tmp_path):
+    """Two spellings of one folder are one store — the trailing separator here,
+    but the same rule covers case and symlinks."""
+    (tmp_path / "work").mkdir()
+    config.set_local_root_override(str(tmp_path / "primary"))
+    config.add_local_root(str(tmp_path / "work") + os.sep)
+    config.add_local_root(str(tmp_path / "work"))
+    assert len(config.get_local_roots()) == 2
+
+
+def test_add_and_remove_persist_to_the_config(tmp_path):
+    config.add_local_root(str(tmp_path / "work"))
+    assert json.loads(config.CONFIG_PATH.read_text())["local_roots"] == [
+        str(tmp_path / "work")
+    ]
+    assert config.remove_local_root(str(tmp_path / "work")) is True
+    assert json.loads(config.CONFIG_PATH.read_text())["local_roots"] == []
+
+
+def test_removing_an_unknown_root_reports_it(tmp_path):
+    assert config.remove_local_root(str(tmp_path / "nope")) is False
+
+
+def test_removing_a_root_leaves_the_folder_alone(tmp_path):
+    """"Remove" forgets a path; deleting boards is `local rm`'s job."""
+    root = tmp_path / "work"
+    root.mkdir()
+    (root / "keep.txt").write_text("data")
+    config.add_local_root(str(root))
+    config.remove_local_root(str(root))
+    assert (root / "keep.txt").read_text() == "data"
+
+
+def test_extras_retarget_nothing(tmp_path):
+    """The reason `local_roots` needs none of `--set-default`'s ceremony: unlike
+    `local_root` it changes no existing invocation's answer."""
+    config.set_local_root(str(tmp_path / "primary"))
+    config.add_local_root(str(tmp_path / "work"))
+    assert config.get_local_root() == str(tmp_path / "primary")
+    assert config.local_root_source() == f"config {config.CONFIG_PATH}"
+
+
+def test_federation_is_off_until_a_process_opts_in():
+    """Process-local, not persisted and not an env var — so `local gc`, `local
+    rm` and `export` stay single-root by definition."""
+    assert config.local_federation_enabled() is False
+    config.set_local_federation(True)
+    assert config.local_federation_enabled() is True
+
+
+def test_a_configured_extra_does_not_turn_federation_on(tmp_path):
+    config.add_local_root(str(tmp_path / "work"))
+    assert config.local_federation_enabled() is False
+
+
 # ── `boards` on an empty local store says where it looked ────────────
 
 def test_boards_on_an_empty_local_store_names_the_store(store_root, capsys):

@@ -41,6 +41,10 @@ def _hermetic(monkeypatch, tmp_path):
     config._backend_override = None
     config._local_root_override = None
     config._server_override = None
+    # Local-store federation is a process-wide opt-in that only `serve()` sets;
+    # a test that turns it on must not leave every later test reading several
+    # store roots.
+    config.set_local_federation(False)
 
     get_backend.cache_clear()
     yield
@@ -49,6 +53,7 @@ def _hermetic(monkeypatch, tmp_path):
     config._backend_override = None
     config._local_root_override = None
     config._server_override = None
+    config.set_local_federation(False)
 
 
 @pytest.fixture

@@ -144,6 +144,96 @@ def set_local_root(path: str) -> None:
     _save(cfg)
 
 
+# ── extra store roots (webview federation) ───────────────────────────
+# `local_roots` is a persisted list of ADDITIONAL store folders, additive only:
+# unlike `local_root` it retargets nothing, so no existing invocation changes
+# behaviour because of it — which is why it needs none of `local init
+# --set-default`'s ceremony. Only a federated consumer (the web app, see
+# `set_local_federation`) ever reads it; a plain CLI invocation keeps its single
+# `--local-root`.
+
+_local_federation = False
+
+
+def _real_path(path: str) -> str:
+    """Comparison key for two paths naming the same folder (symlinks, case,
+    trailing separators). Only ever used to dedupe/match — the *stored* value
+    stays the path the user actually gave."""
+    return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+
+
+def is_same_path(a: str, b: str) -> bool:
+    """Whether two paths name the same folder (see `_real_path`)."""
+    return _real_path(a) == _real_path(b)
+
+
+def get_extra_local_roots() -> list[str]:
+    """The persisted extra store roots, expanded (empty when none)."""
+    raw = _load().get("local_roots") or []
+    return [os.path.expanduser(str(p)) for p in raw if str(p).strip()]
+
+
+def get_local_roots() -> list[str]:
+    """Every store root a federated consumer should read: `[primary] + extras`.
+
+    Index 0 is whatever `get_local_root()` resolves (flag/env/config/default), so
+    the primary store is the same folder every non-federated caller sees. Deduped
+    by real path with order preserved — an extra that names the primary (or names
+    it twice) collapses instead of double-listing every board it holds."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for path in [get_local_root(), *get_extra_local_roots()]:
+        key = _real_path(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(path)
+    return out
+
+
+def add_local_root(path: str) -> bool:
+    """Persist an extra store root. Returns False (writing nothing) when that
+    folder is already reachable — as the primary or as an existing extra."""
+    path = os.path.abspath(os.path.expanduser(path))
+    key = _real_path(path)
+    if any(_real_path(p) == key for p in get_local_roots()):
+        return False
+    cfg = _load()
+    cfg["local_roots"] = [*(cfg.get("local_roots") or []), path]
+    _save(cfg)
+    return True
+
+
+def remove_local_root(path: str) -> bool:
+    """Forget an extra store root — the path only; nothing on disk is touched.
+    Returns False when it wasn't configured (the primary never is)."""
+    key = _real_path(path)
+    stored = _load().get("local_roots") or []
+    keep = [p for p in stored if _real_path(str(p)) != key]
+    if len(keep) == len(stored):
+        return False
+    cfg = _load()
+    cfg["local_roots"] = keep
+    _save(cfg)
+    return True
+
+
+def set_local_federation(enabled: bool = True) -> None:
+    """Opt this *process* into reading every `get_local_roots()` store.
+
+    Process-local on purpose: not persisted and not an env var, so the CLI is
+    untouched by definition rather than by convention — `local gc`, `local rm`
+    and `export` stay unambiguously single-root no matter what is in the config.
+    Only `web.server.serve()` turns it on."""
+    global _local_federation
+    _local_federation = bool(enabled)
+
+
+def local_federation_enabled() -> bool:
+    """Whether this process reads every configured store (see above)."""
+    return _local_federation
+
+
 def set_server_override(value: str) -> None:
     """Set a per-invocation server-URL override (from --server flag)."""
     global _server_override
