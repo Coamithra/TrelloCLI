@@ -73,6 +73,31 @@ function setCardInUrl(cardId) {
 // bar; the rest stay in the dropdown.
 const STAR_KEY = 'trellno:starredBoards';
 
+// ── store folders ───────────────────────────────────────────────────
+// On the local backend the server can federate several store folders (see
+// backends/multilocal.py). Each board then carries the transient `_store` (its
+// folder) and `_storePrimary`; a single-store server sends neither, so
+// everything below is inert there and the UI is byte-identical to before.
+
+// Display name for a store root: its last path component, which is what people
+// actually call the folder. Split on both separators — the path is the server's,
+// so a Windows path can reach a browser on any OS.
+function storeLabel(path) {
+  const parts = String(path || '').split(/[\\/]+/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(path || '');
+}
+
+// The distinct stores the current board list spans, in board order. Empty (not
+// one entry) when the server isn't federating, which is what every caller below
+// branches on.
+function storesInUse() {
+  const seen = [];
+  allBoards.forEach((b) => {
+    if (b._store && seen.indexOf(b._store) === -1) seen.push(b._store);
+  });
+  return seen;
+}
+
 function getStarredSet() {
   try {
     const parsed = JSON.parse(localStorage.getItem(STAR_KEY));
@@ -90,6 +115,11 @@ function saveStarred(arr) {
 // toggle or a board switch.
 function renderNav() {
   const starred = getStarredSet();
+  // Two boards called "Backlog" in two store folders are indistinguishable by
+  // name alone, so name the store — but only when there IS more than one, so a
+  // single-store install's nav and dropdown stay exactly as they were.
+  const stores = storesInUse();
+  const multi = stores.length > 1;
 
   // Quick-swap buttons, one per starred board (board order), active one lit.
   navEl.innerHTML = '';
@@ -98,7 +128,7 @@ function renderNav() {
     btn.type = 'button';
     btn.className = 'board-nav-btn' + (b.id === currentBoardId ? ' active' : '');
     btn.textContent = b.name;
-    btn.title = b.name;
+    btn.title = multi ? `${b.name} — ${storeLabel(b._store)}` : b.name;
     btn.addEventListener('click', () => selectBoard(b.id));
     navEl.appendChild(btn);
   });
@@ -116,11 +146,23 @@ function renderNav() {
   placeholder.disabled = true;
   placeholder.textContent = nonStarred.length ? 'More boards…' : 'No other boards';
   picker.appendChild(placeholder);
+  // Federated: one <optgroup> per store, so the dropdown says which folder each
+  // board came from. Groups keep board order and are created on first use, so a
+  // store whose boards are all starred contributes none.
+  const groups = multi ? {} : null;
   nonStarred.forEach((b) => {
     const opt = document.createElement('option');
     opt.value = b.id;
     opt.textContent = b.name;
-    picker.appendChild(opt);
+    if (!groups) { picker.appendChild(opt); return; }
+    const key = b._store || '';
+    if (!groups[key]) {
+      groups[key] = document.createElement('optgroup');
+      groups[key].label = storeLabel(key) || 'Other';
+      groups[key].title = key;
+      picker.appendChild(groups[key]);
+    }
+    groups[key].appendChild(opt);
   });
   picker.value = starred.has(currentBoardId) ? '' : currentBoardId;
   picker.classList.toggle('hidden', nonStarred.length === 0);
@@ -196,8 +238,16 @@ function post(path, body) {
   });
 }
 
-function del(path) {
-  return api(path, { method: 'DELETE' });
+// A body is optional: every id-addressed DELETE puts the id in the path, but
+// DELETE /api/stores names a filesystem path — which belongs in a body, not in a
+// query string that lands in the server's access log.
+function del(path, body) {
+  if (body === undefined) return api(path, { method: 'DELETE' });
+  return api(path, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 }
 
 // Attachment helpers. isImageAtt / sizeStr mirror fmt.py's is_image / size_str
@@ -1505,6 +1555,21 @@ function openLinkPopover(anchor) {
     });
 
     body.append(field, actions);
+
+    // A `local` magnet carries backend + board + card, never a store root — so
+    // one for a board in a SECONDARY store only resolves for a reader whose own
+    // local root is that folder. Already true of any non-default root; multi-
+    // store just makes it easy to hit, so say which folder this one needs.
+    const home = allBoards.find((b) => b.id === card.idBoard);
+    if (home && home._store && home._storePrimary === false) {
+      const note = document.createElement('p');
+      note.className = 'popover-note';
+      note.textContent = `This board lives in the "${storeLabel(home._store)}" `
+        + `store folder (${home._store}). A local link names the board, not the `
+        + `store, so it only resolves where that folder is the local root.`;
+      body.appendChild(note);
+    }
+
     // Selected on open: the popover is useful even where the clipboard API is
     // unavailable, and the token is long enough that hand-selecting it is a
     // chore. select() leaves the caret at the end, which scrolls a nowrap field
@@ -1973,10 +2038,24 @@ async function openManageBoards() {
 // <<< manage-open <<<
 
 async function renderManagePanel() {
+  // Both fetches BEFORE the drawer is wiped, and one `detailReqSeq` check after
+  // them: the panel shares the drawer with the card detail, so a click on a card
+  // face mid-flight must not get the board sections appended into it. Same guard
+  // openDetail/closeDetail use, and the same reason.
+  const seq = detailReqSeq;
   let boards;
+  let stores = null;
   try {
-    boards = await api('/api/boards?include_closed=true');
+    // Store folders decide which boards exist at all, so the panel lists them
+    // first — and in parallel, since neither response depends on the other. The
+    // stores route is tolerated on failure: a server without it (or a non-local
+    // backend, which answers with none) must still get its board sections.
+    [boards, stores] = await Promise.all([
+      api('/api/boards?include_closed=true'),
+      api('/api/stores').catch(() => null),
+    ]);
   } catch (err) {
+    if (seq !== detailReqSeq) return;
     detailEl.innerHTML = '';
     const p = document.createElement('p');
     p.className = 'error';
@@ -1984,6 +2063,7 @@ async function renderManagePanel() {
     detailEl.appendChild(p);
     return;
   }
+  if (seq !== detailReqSeq) return;  // the drawer moved on while we fetched
   detailEl.innerHTML = '';
 
   const close = document.createElement('button');
@@ -1996,6 +2076,11 @@ async function renderManagePanel() {
   const title = document.createElement('h2');
   title.textContent = 'Manage boards';
   detailEl.appendChild(title);
+
+  if (stores && stores.stores && stores.stores.length) {
+    detailEl.appendChild(heading('Store folders'));
+    detailEl.appendChild(storeSection(stores));
+  }
 
   const active = boards.filter((b) => !b.closed);
   const archived = boards.filter((b) => b.closed);
@@ -2010,6 +2095,95 @@ async function renderManagePanel() {
     + 'restore one to bring it back, or permanently delete it to remove it for good.';
   detailEl.appendChild(hint);
   detailEl.appendChild(boardList(archived, archivedBoardRow, 'Nothing archived.'));
+}
+
+// One row per configured store folder, plus the "add" control. The rows render
+// even when the server disabled store EDITING (a proxied deployment — letting a
+// browser name a server-side directory widens this API to the filesystem, which
+// is a personal-server feature): the list is also what tells you which folder
+// each board came from, so it is worth showing read-only.
+function storeSection(info) {
+  const wrap = document.createElement('div');
+  wrap.className = 'board-mgmt-list';
+  info.stores.forEach((s) => wrap.appendChild(storeRow(s, info.editable)));
+  if (info.editable) {
+    wrap.appendChild(addStoreRow());
+  } else {
+    const note = document.createElement('p');
+    note.className = 'board-mgmt-hint';
+    note.textContent = 'Store folders can only be changed from a personal local '
+      + 'server (trello serve on 127.0.0.1, or --allow-store-editing).';
+    wrap.appendChild(note);
+  }
+  return wrap;
+}
+
+function storeRow(s, editable) {
+  const row = document.createElement('div');
+  row.className = 'board-mgmt-row';
+  const nameBox = document.createElement('div');
+  nameBox.className = 'board-mgmt-name';
+
+  const head = document.createElement('div');
+  head.className = 'store-head';
+  const label = document.createElement('span');
+  label.className = 'store-label';
+  label.textContent = s.label || s.root;
+  head.appendChild(label);
+  if (s.primary) {
+    const badge = document.createElement('span');
+    badge.className = 'store-badge';
+    badge.textContent = 'primary';
+    badge.title = 'This machine\'s default local root — new boards land here.';
+    head.appendChild(badge);
+  }
+  const path = document.createElement('div');
+  path.className = 'store-path';
+  path.textContent = s.root;
+  path.title = s.root;
+  const meta = document.createElement('div');
+  meta.className = 'store-meta' + (s.error ? ' error' : '');
+  // A root that has gone missing shows as a row you can remove, rather than
+  // taking the board list down with it.
+  meta.textContent = s.error
+    ? 'Unavailable: ' + s.error
+    : s.boards + (s.boards === 1 ? ' board' : ' boards');
+  nameBox.append(head, path, meta);
+
+  const actions = document.createElement('div');
+  actions.className = 'board-mgmt-actions';
+  if (editable && !s.primary) {
+    const rm = document.createElement('button');
+    rm.className = 'btn';
+    rm.textContent = 'Remove';
+    rm.title = 'Forget this folder — nothing on disk is deleted';
+    rm.addEventListener('click', () =>
+      panelAction(rm, () => del('/api/stores', { path: s.root })));
+    actions.appendChild(rm);
+  }
+  row.append(nameBox, actions);
+  return row;
+}
+
+function addStoreRow() {
+  const row = document.createElement('div');
+  row.className = 'board-mgmt-row';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'inline-input';
+  input.placeholder = 'Add store folder… (a path on the server)';
+  const btn = document.createElement('button');
+  btn.className = 'btn-primary';
+  btn.textContent = 'Add';
+  const submit = () => {
+    const path = input.value.trim();
+    if (!path) return;
+    panelAction(btn, () => post('/api/stores', { path }));
+  };
+  btn.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  row.append(input, btn);
+  return row;
 }
 
 function boardList(boards, rowFn, emptyText) {
@@ -2055,9 +2229,10 @@ function boardRowShell(b) {
   return { row, actions };
 }
 
-// Run a board mutation, then re-skin the nav and rebuild the panel. `btn` is
-// re-enabled on failure (on success the row is replaced by the re-render).
-async function boardAction(btn, fn) {
+// Run a mutation made from this panel — a board's, or a store folder's, which
+// changes which boards exist — then re-skin the nav and rebuild the panel. `btn`
+// is re-enabled on failure (on success the row is replaced by the re-render).
+async function panelAction(btn, fn) {
   btn.disabled = true;
   try {
     await fn();
@@ -2075,7 +2250,7 @@ function activeBoardRow(b) {
   archiveBtn.className = 'btn';
   archiveBtn.textContent = 'Archive';
   archiveBtn.addEventListener('click', () =>
-    boardAction(archiveBtn, () => patch(`/api/boards/${b.id}`, { closed: true })));
+    panelAction(archiveBtn, () => patch(`/api/boards/${b.id}`, { closed: true })));
   actions.appendChild(archiveBtn);
   return row;
 }
@@ -2086,7 +2261,7 @@ function archivedBoardRow(b) {
   restoreBtn.className = 'btn';
   restoreBtn.textContent = 'Restore';
   restoreBtn.addEventListener('click', () =>
-    boardAction(restoreBtn, () => patch(`/api/boards/${b.id}`, { closed: false })));
+    panelAction(restoreBtn, () => patch(`/api/boards/${b.id}`, { closed: false })));
   const delBtn = document.createElement('button');
   delBtn.className = 'btn-danger';
   delBtn.textContent = 'Delete';
@@ -2094,7 +2269,7 @@ function archivedBoardRow(b) {
   delBtn.addEventListener('click', () => {
     if (!window.confirm(`Permanently delete "${b.name}"? This removes the board `
       + `and all its files and cannot be undone.`)) return;
-    boardAction(delBtn, () => del(`/api/boards/${b.id}?confirm=true`));
+    panelAction(delBtn, () => del(`/api/boards/${b.id}?confirm=true`));
   });
   actions.append(restoreBtn, delBtn);
   return row;

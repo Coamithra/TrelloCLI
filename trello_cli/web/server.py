@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import api, config, magnet
+from ..backends import get_backend
 from ..backends.base import Backend
 from . import live
 
@@ -216,9 +217,47 @@ def _ok(fn: Any, *args: Any, **kwargs: Any) -> Any:
         raise HTTPException(status_code=502, detail=f"Backend request failed: {e}")
 
 
+def _store_rows() -> list[dict]:
+    """One row per configured store folder, for `GET /api/stores`.
+
+    `boards` counts what each root holds on its own, so a folder that turns out
+    to be a duplicate still reports its real contents (the picker drops the
+    shadowed copy — see multilocal.py). A root that has gone missing or
+    unreadable comes back with `error` instead of failing the whole list: the UI
+    must be able to show a dead path as a row you can remove."""
+    from ..backends.local import LocalBackend
+
+    rows = []
+    for i, root in enumerate(config.get_local_roots()):
+        row = {
+            "root": root,
+            "label": os.path.basename(os.path.normpath(root)) or root,
+            "primary": i == 0,
+            "boards": 0,
+        }
+        try:
+            row["boards"] = len(LocalBackend(root).get_boards(include_closed=True))
+        except (OSError, SystemExit) as e:
+            row["error"] = str(e) or "unreadable"
+        rows.append(row)
+    return rows
+
+
 def create_app(token: str | None = None, host: str = "127.0.0.1",
-               extra_hosts: tuple[str, ...] = ()) -> FastAPI:
+               extra_hosts: tuple[str, ...] = (),
+               allow_store_editing: bool = False) -> FastAPI:
     app = FastAPI(title="Trellno Web", docs_url=None, redoc_url=None)
+
+    # Adding a store folder means a browser naming a server-side directory,
+    # which widens this API from "board data" to "the filesystem". That is fine
+    # for the personal local server the feature is for, and not fine for the
+    # hosted deployment in deploy/ — so it is enabled only for a loopback bind
+    # with no proxied public domain, or when explicitly forced with
+    # `serve --allow-store-editing`. When off, GET /api/stores still LISTS (the
+    # UI labels boards with their store either way) and the mutating routes 403.
+    store_editing = allow_store_editing or (
+        host in _LOOPBACK_HOSTS and not extra_hosts
+    )
 
     # DNS-rebinding guard (applies to EVERY request — API, SSE, and the static
     # shell): reject any Host header not on the allow-list before routing. A page
@@ -500,6 +539,109 @@ def create_app(token: str | None = None, host: str = "127.0.0.1",
         # The composer only sends a name; new cards land at the bottom.
         return _ok(api.create_card, list_id, name, pos="bottom")
 
+    # ── store folders (local backend only) ───────────────────────────
+
+    def _require_store_editing() -> None:
+        if not store_editing:
+            raise HTTPException(
+                status_code=403,
+                detail="Store editing is disabled on this server. It is enabled "
+                       "for a personal loopback server, or with "
+                       "`trello serve --allow-store-editing`.",
+            )
+        if config.get_backend_name() != "local":
+            raise HTTPException(
+                status_code=400,
+                detail="Store folders only exist for the local backend "
+                       f"(this server runs {config.get_backend_name()}).",
+            )
+
+    def _valid_store_path(body: dict[str, Any]) -> str:
+        raw = (body.get("path") or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="A folder path is required.")
+        path = os.path.abspath(os.path.expanduser(raw))
+        if not os.path.exists(path):
+            raise HTTPException(status_code=400, detail=f"No such folder: {path}")
+        if not os.path.isdir(path):
+            raise HTTPException(status_code=400, detail=f"Not a folder: {path}")
+        if not os.access(path, os.R_OK):
+            raise HTTPException(status_code=400, detail=f"Folder is not readable: {path}")
+        # Refuse a non-empty folder that holds no board: adding one is persisted
+        # AND handed to a *recursive* watchdog watch, so a typo naming `C:\` or a
+        # home directory would schedule thousands of watches and bump the change
+        # counter on every unrelated file write. An empty folder is fine — that is
+        # a store waiting for its first board — and so is one holding only the
+        # store lock, i.e. a store whose boards have all been deleted.
+        from ..backends.store import LocalStore
+
+        try:
+            has_boards = bool(LocalStore(path).board_ids())
+            has_files = any(p.name != ".lock" for p in Path(path).iterdir())
+        except OSError as e:
+            raise HTTPException(status_code=400, detail=f"Cannot read {path}: {e}")
+        if has_files and not has_boards:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{path} doesn't look like a local store (no board folders "
+                       "in it). Create one with `trello local init <path>`, or "
+                       "point this at an existing store's root.",
+            )
+        return path
+
+    @app.get("/api/stores")
+    def list_stores() -> dict:
+        """The configured store folders, and whether this server lets the browser
+        change them. Always listable (the UI labels each board with its store);
+        empty for a non-local backend, which has no store folders at all."""
+        if config.get_backend_name() != "local":
+            return {"editable": False, "stores": []}
+        return {"editable": store_editing, "stores": _store_rows()}
+
+    @app.post("/api/stores")
+    def add_store(body: dict[str, Any]) -> dict:
+        """Add a store folder: persist it, rebuild the backend, and arm its
+        watcher so a store added mid-session goes live without a reconnect (the
+        SSE stream resolves its root list once per connection, on purpose)."""
+        _require_store_editing()
+        path = _valid_store_path(body)
+        if not config.add_local_root(path):
+            raise HTTPException(
+                status_code=400,
+                detail=f"That folder is already in use: {path}",
+            )
+        get_backend.cache_clear()
+        live.start_watching(path)
+        return {"editable": store_editing, "stores": _store_rows()}
+
+    @app.delete("/api/stores")
+    def remove_store(body: dict[str, Any]) -> dict:
+        """Forget a store folder. The path only — nothing on disk is touched, so
+        re-adding it brings every board back. The primary root is refused: it is
+        where `create_board` writes and what every non-federated invocation on
+        this machine uses, and it is set by `local init --set-default`, not
+        here."""
+        _require_store_editing()
+        raw = (body.get("path") or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="A folder path is required.")
+        path = os.path.expanduser(raw)
+        roots = config.get_local_roots()
+        if roots and config.is_same_path(path, roots[0]):
+            raise HTTPException(
+                status_code=400,
+                detail="Refusing to remove the primary store — it is this "
+                       "machine's default local root (change it with "
+                       "`trello local init <path> --set-default`).",
+            )
+        if not config.remove_local_root(path):
+            raise HTTPException(
+                status_code=404, detail=f"Store folder not found: {path}"
+            )
+        get_backend.cache_clear()
+        live.stop_watching(path)
+        return {"editable": store_editing, "stores": _store_rows()}
+
     @app.get("/api/events")
     async def events(board: str | None = None) -> StreamingResponse:
         """Server-Sent Events stream powering live refresh.
@@ -516,13 +658,18 @@ def create_app(token: str | None = None, host: str = "127.0.0.1",
         is connected. Without a board it falls back to keep-alive only.
         EventSource on the client auto-reconnects if the connection drops."""
         is_local = config.get_backend_name() == "local"
-        # Resolve the store root ONCE per stream: config.get_local_root() reads
+        # Resolve the store roots ONCE per stream: config.get_local_roots() reads
         # and parses the config file off disk, and the tick loop below runs every
         # second for the life of the connection — re-reading it each tick would be
-        # blocking disk I/O on the event loop 60×/min per open tab. The path is
-        # stable for the process; only its existence changes (start_watching
-        # re-checks that cheaply).
-        local_root = config.get_local_root() if is_local else None
+        # blocking disk I/O on the event loop 60×/min per open tab. The paths are
+        # stable for the connection; only their existence changes (start_watching
+        # re-checks that cheaply). A store ADDED mid-session doesn't need this
+        # list to move: POST /api/stores arms its watcher itself, and every
+        # watcher feeds the one shared counter. A store REMOVED does — the tick
+        # loop below re-arms the list it holds, which would resurrect the watcher
+        # `DELETE /api/stores` just stopped — so it re-resolves (one disk read)
+        # when `live.roots_epoch()` moves, which only a removal does.
+        local_roots = config.get_local_roots() if is_local else []
         # Poll Trello less aggressively than the local file-watch: it's a network
         # round-trip per tick and the API is rate-limited.
         poll_every = 5
@@ -540,8 +687,10 @@ def create_app(token: str | None = None, host: str = "127.0.0.1",
         async def gen() -> AsyncIterator[str]:
             # Runs until the client disconnects: Starlette cancels the task, which
             # raises CancelledError at the await below and ends the generator.
+            nonlocal local_roots
             yield ": connected\n\n"
             last = live.get_version()
+            epoch = live.roots_epoch()
             last_action: str | None = None
             if not is_local and board:
                 last_action = await asyncio.to_thread(_latest_action_id, board)
@@ -550,9 +699,12 @@ def create_app(token: str | None = None, host: str = "127.0.0.1",
             while True:
                 await asyncio.sleep(1.0)
                 ticks += 1
-                # Re-arm each tick (idempotent): if the store root didn't exist at
-                # connect time, the watcher starts as soon as it appears.
-                if is_local and live.start_watching(local_root):
+                if is_local and live.roots_epoch() != epoch:
+                    epoch = live.roots_epoch()
+                    local_roots = config.get_local_roots()
+                # Re-arm each tick (idempotent): if a store root didn't exist at
+                # connect time, its watcher starts as soon as it appears.
+                if is_local and live.start_watching_all(local_roots):
                     cur = live.get_version()
                     if cur != last:
                         last = cur
@@ -596,7 +748,8 @@ def create_app(token: str | None = None, host: str = "127.0.0.1",
 
 
 def serve(host: str = "127.0.0.1", port: int = 8787, open_browser: bool = True,
-          token: str | None = None, allow_hosts: tuple[str, ...] = ()) -> None:
+          token: str | None = None, allow_hosts: tuple[str, ...] = (),
+          allow_store_editing: bool = False) -> None:
     """Boot the web server (blocking).
 
     Single-process — no uvicorn reload/workers — so the in-process `--backend`
@@ -607,7 +760,12 @@ def serve(host: str = "127.0.0.1", port: int = 8787, open_browser: bool = True,
     and the token is required (Bearer header or `?token=`) on every API request.
     Loopback stays token-free unless a token is passed explicitly — a hosted
     deployment behind a reverse proxy binds loopback and passes `token` plus
-    `allow_hosts` (the public domain(s) the proxy forwards in the Host header)."""
+    `allow_hosts` (the public domain(s) the proxy forwards in the Host header).
+
+    This is also the only entry point that federates the local stores (every
+    `local_roots` folder, not just the primary). Adding/removing one from the
+    browser is enabled for a personal loopback server and off for a proxied
+    deployment; `allow_store_editing` forces it on."""
     import threading
     import webbrowser
 
@@ -617,7 +775,15 @@ def serve(host: str = "127.0.0.1", port: int = 8787, open_browser: bool = True,
     if not is_loopback and not token:
         token = secrets.token_urlsafe(16)
 
-    app = create_app(token=token, host=host, extra_hosts=tuple(allow_hosts))
+    # The webview — and ONLY the webview — reads every configured store folder
+    # (`local_roots`), so one picker can hold boards from several stores. Set
+    # here rather than in `config` itself so the CLI is single-root by
+    # definition rather than by convention; see config.set_local_federation.
+    config.set_local_federation(True)
+    get_backend.cache_clear()
+
+    app = create_app(token=token, host=host, extra_hosts=tuple(allow_hosts),
+                     allow_store_editing=allow_store_editing)
     browse_host = "127.0.0.1" if host in _WILDCARD_HOSTS else host
     browse_url = f"http://{browse_host}:{port}/"
     if token:
@@ -635,6 +801,15 @@ def serve(host: str = "127.0.0.1", port: int = 8787, open_browser: bool = True,
         f"Trellno web on {browse_url}  "
         f"(backend: {config.get_backend_name()})  — Ctrl-C to stop"
     )
+    if config.get_backend_name() == "local":
+        roots = config.get_local_roots()
+        if len(roots) > 1:
+            # Which folders the picker is about to merge. Worth a line: a board
+            # appearing (or not) is otherwise the only symptom of a store having
+            # been added, removed, or gone missing since the last run.
+            print("Local stores: " + ", ".join(
+                f"{r}{' (primary)' if i == 0 else ''}"
+                for i, r in enumerate(roots)))
     if config.get_backend_name() == "local" and not live.watchdog_available():
         # The SSE stream degrades to keep-alive-only without watchdog, so the
         # board silently stops auto-updating. Announce it instead of failing mute.

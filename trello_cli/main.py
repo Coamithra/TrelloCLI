@@ -233,9 +233,15 @@ Data:
 Web:
   serve [--port 8787] [--host 127.0.0.1] [--token <t>] [--no-browser]
         [--allow-host <h1,h2>]  Launch the drag-drop kanban web app for the
-                                selected backend (pip install trello-cli[web]).
+        [--allow-store-editing] selected backend (pip install trello-cli[web]).
                                 Binds 127.0.0.1 by default (local only). Live-
                                 refreshes a local board as its files change.
+                                On --backend local it shows every store folder
+                                in ~/.trello-cli.json's local_roots at once
+                                (add/remove them from the ⚙ panel; the CLI
+                                itself keeps one --local-root per invocation).
+                                Store editing is on for a loopback bind only —
+                                --allow-store-editing forces it on elsewhere.
                                 Hosted (see deploy/): bind loopback behind a
                                 reverse proxy with --token and --allow-host
                                 <public domain>; point other machines at it
@@ -3015,13 +3021,13 @@ def _export_to_trello(flags: dict) -> None:
 
 def cmd_serve(args: list[str]) -> None:
     positional, flags = _parse_flags(
-        args, bool_flags=("--no-browser",),
+        args, bool_flags=("--no-browser", "--allow-store-editing"),
         value_flags=("--port", "--host", "--token", "--allow-host"),
     )
     if positional:
         raise SystemExit(
             "Usage: trello serve [--port <n>] [--host <addr>] [--token <t>] "
-            "[--no-browser] [--allow-host <h1,h2>]"
+            "[--no-browser] [--allow-host <h1,h2>] [--allow-store-editing]"
         )
     try:
         from .web.server import serve
@@ -3046,7 +3052,11 @@ def cmd_serve(args: list[str]) -> None:
     ) if allow_raw else ()
     serve(host=str(host), port=port, token=token,
           open_browser=not flags.get("--no-browser"),
-          allow_hosts=allow_hosts)
+          allow_hosts=allow_hosts,
+          # Adding a store folder from the browser means naming a server-side
+          # directory, so it is on only for a personal loopback server — this
+          # forces it on for the deployments that gate themselves off.
+          allow_store_editing=bool(flags.get("--allow-store-editing")))
 
 
 # ── Workflow commands ───────────────────────────────────────────────

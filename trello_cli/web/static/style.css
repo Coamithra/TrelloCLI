@@ -568,6 +568,26 @@ body.dragging .cards { overflow-y: hidden; }
 .board-mgmt-actions { flex: 0 0 auto; display: flex; gap: 6px; }
 .board-mgmt-actions .btn, .board-mgmt-actions .btn-danger { padding: 3px 8px; font-size: 12px; }
 
+/* Store-folder rows (same shell as a board row: label, then the details) */
+.store-head { display: flex; align-items: center; gap: 6px; }
+.store-label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.store-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 6px;
+}
+/* The full path is the identity of a store, so it wraps rather than truncating —
+   two folders can differ only in a middle segment. */
+.store-path { color: var(--text-dim); font-size: 11px; word-break: break-all; }
+.store-meta { color: var(--text-dim); font-size: 12px; }
+.store-meta.error { color: var(--error); }
+/* The add-store row is input + button on one line (.inline-input is width:100%
+   on its own, which would push the button out of a flex row). */
+.board-mgmt-row .inline-input { flex: 1 1 auto; min-width: 0; }
+
 /* ── Attachments (detail panel) ── */
 .detail-empty { color: var(--text-dim); margin: 6px 0; }
 .attachment {
