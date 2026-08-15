@@ -201,6 +201,10 @@ def multi_web(tmp_path):
     return TestClient(app, base_url="http://127.0.0.1"), primary, extra
 
 
+def client_of(multi_web):
+    return multi_web[0]
+
+
 def test_boards_come_from_every_store(multi_web):
     client, primary, extra = multi_web
     boards = client.get("/api/boards").json()
@@ -273,6 +277,36 @@ def test_adding_a_file_is_refused(multi_web, tmp_path):
     assert "Not a folder" in r.json()["detail"]
 
 
+def test_adding_a_folder_that_is_not_a_store_is_refused(multi_web, tmp_path):
+    """An added root is persisted AND handed to a *recursive* watchdog watch, so
+    a typo naming a home directory would schedule thousands of watches and bump
+    the change counter on every unrelated write."""
+    junk = tmp_path / "downloads"
+    junk.mkdir()
+    (junk / "photo.png").write_bytes(b"x")
+    r = client_of(multi_web).post("/api/stores", json={"path": str(junk)})
+    assert r.status_code == 400
+    assert "local store" in r.json()["detail"]
+    assert "local init" in r.json()["detail"]
+
+
+def test_an_empty_folder_is_a_valid_store(multi_web, tmp_path):
+    """A store waiting for its first board — `local init` makes exactly this."""
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    assert client_of(multi_web).post(
+        "/api/stores", json={"path": str(fresh)}).status_code == 200
+
+
+def test_a_store_whose_boards_were_all_deleted_is_still_a_store(multi_web, tmp_path):
+    """It keeps its `.lock`, which must not read as "some other folder's files"."""
+    used = tmp_path / "emptied"
+    used.mkdir()
+    (used / ".lock").write_text("")
+    assert client_of(multi_web).post(
+        "/api/stores", json={"path": str(used)}).status_code == 200
+
+
 def test_adding_a_store_twice_is_refused(multi_web):
     client, _, extra = multi_web
     r = client.post("/api/stores", json={"path": extra})
@@ -302,6 +336,18 @@ def test_removing_an_unconfigured_store_is_a_404(multi_web, tmp_path):
     client, *_ = multi_web
     r = client.request("DELETE", "/api/stores", json={"path": str(tmp_path / "x")})
     assert r.status_code == 404
+
+
+def test_removing_a_store_invalidates_an_open_streams_root_list(multi_web):
+    """`/api/events` resolves its roots once per connection and re-arms them every
+    tick, so without this the watcher `DELETE /api/stores` just stopped would be
+    recreated a second later from that stale list."""
+    from trello_cli.web import live
+
+    client, _, extra = multi_web
+    before = live.roots_epoch()
+    client.request("DELETE", "/api/stores", json={"path": extra})
+    assert live.roots_epoch() > before
 
 
 @pytest.fixture

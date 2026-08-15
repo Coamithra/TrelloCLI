@@ -567,6 +567,26 @@ def create_app(token: str | None = None, host: str = "127.0.0.1",
             raise HTTPException(status_code=400, detail=f"Not a folder: {path}")
         if not os.access(path, os.R_OK):
             raise HTTPException(status_code=400, detail=f"Folder is not readable: {path}")
+        # Refuse a non-empty folder that holds no board: adding one is persisted
+        # AND handed to a *recursive* watchdog watch, so a typo naming `C:\` or a
+        # home directory would schedule thousands of watches and bump the change
+        # counter on every unrelated file write. An empty folder is fine — that is
+        # a store waiting for its first board — and so is one holding only the
+        # store lock, i.e. a store whose boards have all been deleted.
+        from ..backends.store import LocalStore
+
+        try:
+            has_boards = bool(LocalStore(path).board_ids())
+            has_files = any(p.name != ".lock" for p in Path(path).iterdir())
+        except OSError as e:
+            raise HTTPException(status_code=400, detail=f"Cannot read {path}: {e}")
+        if has_files and not has_boards:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{path} doesn't look like a local store (no board folders "
+                       "in it). Create one with `trello local init <path>`, or "
+                       "point this at an existing store's root.",
+            )
         return path
 
     @app.get("/api/stores")
@@ -645,7 +665,10 @@ def create_app(token: str | None = None, host: str = "127.0.0.1",
         # stable for the connection; only their existence changes (start_watching
         # re-checks that cheaply). A store ADDED mid-session doesn't need this
         # list to move: POST /api/stores arms its watcher itself, and every
-        # watcher feeds the one shared counter.
+        # watcher feeds the one shared counter. A store REMOVED does — the tick
+        # loop below re-arms the list it holds, which would resurrect the watcher
+        # `DELETE /api/stores` just stopped — so it re-resolves (one disk read)
+        # when `live.roots_epoch()` moves, which only a removal does.
         local_roots = config.get_local_roots() if is_local else []
         # Poll Trello less aggressively than the local file-watch: it's a network
         # round-trip per tick and the API is rate-limited.
@@ -664,8 +687,10 @@ def create_app(token: str | None = None, host: str = "127.0.0.1",
         async def gen() -> AsyncIterator[str]:
             # Runs until the client disconnects: Starlette cancels the task, which
             # raises CancelledError at the await below and ends the generator.
+            nonlocal local_roots
             yield ": connected\n\n"
             last = live.get_version()
+            epoch = live.roots_epoch()
             last_action: str | None = None
             if not is_local and board:
                 last_action = await asyncio.to_thread(_latest_action_id, board)
@@ -674,6 +699,9 @@ def create_app(token: str | None = None, host: str = "127.0.0.1",
             while True:
                 await asyncio.sleep(1.0)
                 ticks += 1
+                if is_local and live.roots_epoch() != epoch:
+                    epoch = live.roots_epoch()
+                    local_roots = config.get_local_roots()
                 # Re-arm each tick (idempotent): if a store root didn't exist at
                 # connect time, its watcher starts as soon as it appears.
                 if is_local and live.start_watching_all(local_roots):

@@ -208,11 +208,11 @@ def remove_local_root(path: str) -> bool:
     """Forget an extra store root — the path only; nothing on disk is touched.
     Returns False when it wasn't configured (the primary never is)."""
     key = _real_path(path)
-    stored = _load().get("local_roots") or []
+    cfg = _load()
+    stored = cfg.get("local_roots") or []
     keep = [p for p in stored if _real_path(str(p)) != key]
     if len(keep) == len(stored):
         return False
-    cfg = _load()
     cfg["local_roots"] = keep
     _save(cfg)
     return True

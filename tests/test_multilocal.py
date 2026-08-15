@@ -303,6 +303,41 @@ def test_a_shadowed_duplicate_is_warned_once(duplicated, capsys):
     assert capsys.readouterr().err == ""
 
 
+# ── an unreadable store must not take the board list down ────────────
+
+def test_one_unreadable_store_does_not_break_the_board_list(two_stores, capsys):
+    """A federated list spans folders this process doesn't control: a
+    permission-denied directory, or a stalled network / cloud-sync mount, raises
+    from the very first `iterdir`. The `/api/stores` row reports it (with its
+    error) and is how the user removes it — so the board list has to survive."""
+    fed, _, _, aid, _ = two_stores
+
+    def boom():
+        raise OSError("device not ready")
+
+    # The federation builds its OWN backends from the roots, so the store to
+    # break is the one it holds — not the fixture's handle on the same folder.
+    fed.backends[1].store.board_ids = boom
+    boards = fed.get_boards()
+    assert [x["name"] for x in boards] == ["Home"]
+    assert "could not be read" in capsys.readouterr().err
+    # …and the surviving store is fully usable.
+    assert fed.get_board(aid)["name"] == "Home"
+
+
+def test_an_unreadable_store_is_warned_once(two_stores, capsys):
+    fed, *_ = two_stores
+
+    def boom():
+        raise OSError("device not ready")
+
+    fed.backends[1].store.board_ids = boom
+    fed.get_boards()
+    capsys.readouterr()
+    fed.get_boards()
+    assert capsys.readouterr().err == ""
+
+
 def test_writes_to_a_duplicated_id_go_to_the_winning_store(duplicated):
     fed, a, b, bid = duplicated
     fed.update_board(bid, name="Renamed")

@@ -88,8 +88,10 @@ class MultiLocalBackend(Backend):
         # board id → owning backend; rebuilt on a miss (see `_for_board`).
         self._board_map: dict[str, LocalBackend] = {}
         # Board ids already warned about, so a shadowed duplicate costs one line
-        # per process rather than one per request.
+        # per process rather than one per request. Same for a store root that
+        # can't be read (see `_tolerant`).
         self._warned_shadowed: set[str] = set()
+        self._warned_unreadable: set[str] = set()
 
     # ── routing ──────────────────────────────────────────────────────
 
@@ -109,6 +111,24 @@ class MultiLocalBackend(Backend):
             "_storePrimary": be is self.primary,
         }
 
+    def _tolerant(self, be: LocalBackend, call: Callable[[], list]) -> list:
+        """Run a per-store read, degrading an unreadable store to no rows.
+
+        A federated board list spans folders the process does not control: a
+        permission-denied directory, or a stalled network / cloud-sync mount,
+        raises `OSError` from the very first `iterdir`. One such folder must not
+        take the whole board list down with it — the `/api/stores` row already
+        reports it (with its error), and that row is how the user removes it."""
+        try:
+            return call()
+        except OSError as e:
+            root = str(be.store.root)
+            if root not in self._warned_unreadable:
+                self._warned_unreadable.add(root)
+                print(f"WARNING: local store {root} could not be read ({e}); "
+                      "skipping it.", file=sys.stderr)
+            return []
+
     def _index_boards(self) -> None:
         """Rebuild `board id → backend` from the stores on disk.
 
@@ -118,7 +138,7 @@ class MultiLocalBackend(Backend):
         without a restart."""
         index: dict[str, LocalBackend] = {}
         for be in self.backends:
-            for bid in be.store.board_ids():
+            for bid in self._tolerant(be, be.store.board_ids):
                 owner = index.get(bid)
                 if owner is None:
                     index[bid] = be
@@ -210,7 +230,9 @@ class MultiLocalBackend(Backend):
         self._index_boards()
         out: list[dict] = []
         for be in self.backends:
-            for b in be.get_boards(include_closed=include_closed):
+            rows = self._tolerant(
+                be, lambda be=be: be.get_boards(include_closed=include_closed))
+            for b in rows:
                 if self._owns(b["id"], be):
                     out.append(self._tag(b, be))
         return out
@@ -289,9 +311,9 @@ class MultiLocalBackend(Backend):
         self._index_boards()
         out: list[dict] = []
         for be in self.backends:
-            hits = be.search_cards(
+            hits = self._tolerant(be, lambda be=be: be.search_cards(
                 None, query, list_id=list_id, include_closed=include_closed,
-                partial=partial, substring=substring)
+                partial=partial, substring=substring))
             out.extend(c for c in hits if self._owns(c.get("idBoard", ""), be))
         q = _parse_query_terms(query)
         if out and q.sort:
@@ -323,7 +345,7 @@ class MultiLocalBackend(Backend):
         self._index_boards()
         out: list[dict] = []
         for be in self.backends:
-            out.extend(c for c in be.get_my_cards()
+            out.extend(c for c in self._tolerant(be, be.get_my_cards)
                        if self._owns(c.get("idBoard", ""), be))
         return out
 
@@ -466,5 +488,6 @@ class MultiLocalBackend(Backend):
             except SystemExit as e:
                 if first is None:
                     first = e
-        raise first if first is not None else SystemExit(
-            f"Cannot download attachment: {url}")
+        # `first` is always set here: __init__ refuses an empty root list, so the
+        # loop ran at least once and every iteration either returned or raised.
+        raise first  # type: ignore[misc]

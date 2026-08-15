@@ -32,6 +32,13 @@ _version = 0
 # aren't looking at into a no-op render, which is far cheaper than teaching the
 # watcher which board a file belongs to.
 _observers: dict[str, Any] = {}
+# Bumped whenever a root is RETIRED (`stop_watching`). The SSE stream resolves
+# its root list once per connection and re-arms it every tick, so without this a
+# removed store's watcher would be recreated a second later from that stale list
+# — and the thread and OS handle `stop_watching` exists to release come straight
+# back. Additions need no bump: a captured list missing a new root is harmless,
+# since the route that added it armed its watcher itself.
+_roots_epoch = 0
 
 
 def _bump() -> None:
@@ -114,12 +121,20 @@ def start_watching_all(roots: Iterable[str]) -> bool:
     return any([start_watching(r) for r in roots])
 
 
+def roots_epoch() -> int:
+    """Counter of root RETIREMENTS — see `_roots_epoch`. A caller holding a
+    resolved root list re-resolves it when this moves."""
+    return _roots_epoch
+
+
 def stop_watching(root: str) -> None:
     """Drop a root's watcher (idempotent).
 
     Called when a store is removed from the webview: without it, a folder nobody
     is looking at any more would keep bumping the counter — and keep a thread and
     an OS handle open on it — for the life of the server."""
+    global _roots_epoch
+    _roots_epoch += 1
     obs = _observers.pop(str(Path(root).expanduser()), None)
     if obs is None:
         return

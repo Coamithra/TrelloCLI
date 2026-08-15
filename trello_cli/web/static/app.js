@@ -2038,11 +2038,24 @@ async function openManageBoards() {
 // <<< manage-open <<<
 
 async function renderManagePanel() {
+  // Both fetches BEFORE the drawer is wiped, and one `detailReqSeq` check after
+  // them: the panel shares the drawer with the card detail, so a click on a card
+  // face mid-flight must not get the board sections appended into it. Same guard
+  // openDetail/closeDetail use, and the same reason.
+  const seq = detailReqSeq;
   let boards;
   let stores = null;
   try {
-    boards = await api('/api/boards?include_closed=true');
+    // Store folders decide which boards exist at all, so the panel lists them
+    // first — and in parallel, since neither response depends on the other. The
+    // stores route is tolerated on failure: a server without it (or a non-local
+    // backend, which answers with none) must still get its board sections.
+    [boards, stores] = await Promise.all([
+      api('/api/boards?include_closed=true'),
+      api('/api/stores').catch(() => null),
+    ]);
   } catch (err) {
+    if (seq !== detailReqSeq) return;
     detailEl.innerHTML = '';
     const p = document.createElement('p');
     p.className = 'error';
@@ -2050,6 +2063,7 @@ async function renderManagePanel() {
     detailEl.appendChild(p);
     return;
   }
+  if (seq !== detailReqSeq) return;  // the drawer moved on while we fetched
   detailEl.innerHTML = '';
 
   const close = document.createElement('button');
@@ -2063,13 +2077,6 @@ async function renderManagePanel() {
   title.textContent = 'Manage boards';
   detailEl.appendChild(title);
 
-  // Store folders come first: they decide which boards the two sections below
-  // can even contain. Fetched separately and tolerated on failure — a server
-  // without the route (or a non-local backend, which answers with none) must
-  // still get the board sections it has always had.
-  try {
-    stores = await api('/api/stores');
-  } catch (err) { stores = null; }
   if (stores && stores.stores && stores.stores.length) {
     detailEl.appendChild(heading('Store folders'));
     detailEl.appendChild(storeSection(stores));
