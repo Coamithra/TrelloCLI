@@ -288,10 +288,8 @@ class MultiLocalBackend(Backend):
         return self._for_board(board_id).get_board_cards(
             board_id, card_filter=card_filter)
 
-    def get_cards_in_list(self, list_id: str,
-                          with_latest_comment: bool = False) -> list[dict]:
-        return self._for_list(list_id).get_cards_in_list(
-            list_id, with_latest_comment=with_latest_comment)
+    def get_cards_in_list(self, list_id: str) -> list[dict]:
+        return self._for_list(list_id).get_cards_in_list(list_id)
 
     def search_cards(self, board_id: str | None, query: str, *,
                      list_id: str | None = None, include_closed: bool = False,

@@ -28,7 +28,7 @@ def _trello_card_full():  # get_card fields + checklists + attachments
         "labels": [{"id": "l" * 24, "name": "urgent", "color": "red"}],
         "due": _ISO, "dueComplete": False, "idBoard": "b" * 24,
         "idList": "t" * 24, "idMembers": [], "dateLastActivity": _ISO,
-        "checklists": [], "attachments": [],
+        "checklists": [], "attachments": [], "badges": {"comments": 0},
     }
 
 
@@ -37,6 +37,7 @@ def _trello_board_card():  # get_board_cards fields
         "id": "c" * 24, "name": "Card", "shortUrl": "http://x/c",
         "labels": [], "due": _ISO, "dueComplete": False, "idList": "t" * 24,
         "idMembers": [], "dateLastActivity": _ISO, "pos": 65536,
+        "badges": {"comments": 0},
     }
 
 
@@ -45,6 +46,7 @@ def _trello_list_card():  # get_cards_in_list fields (note: no idList)
         "id": "c" * 24, "name": "Card", "shortUrl": "http://x/c",
         "labels": [], "due": _ISO, "dueComplete": False,
         "idMembers": [], "dateLastActivity": _ISO, "pos": 65536,
+        "badges": {"comments": 0},
     }
 
 
@@ -52,7 +54,7 @@ def _trello_my_card():  # get_my_cards fields
     return {
         "id": "c" * 24, "name": "Card", "shortUrl": "http://x/c",
         "labels": [], "due": _ISO, "dueComplete": False, "idBoard": "b" * 24,
-        "idList": "t" * 24, "dateLastActivity": _ISO,
+        "idList": "t" * 24, "dateLastActivity": _ISO, "badges": {"comments": 0},
     }
 
 
@@ -109,7 +111,9 @@ def local(board):
 
 
 # Shared contract keys consumed by fmt.py / app.js.
-CARD_CONTRACT = {"id", "name", "pos", "idList", "due", "dueComplete", "labels"}
+# `badges` carries the comment count every card listing shows (`Cmts`).
+CARD_CONTRACT = {"id", "name", "pos", "idList", "due", "dueComplete", "labels",
+                 "badges"}
 DETAIL_CONTRACT = {"id", "name", "desc", "labels", "due", "dueComplete",
                    "idBoard", "checklists", "attachments"}
 BOARD_CONTRACT = {"id", "name", "closed"}

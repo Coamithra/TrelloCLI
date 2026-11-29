@@ -88,15 +88,42 @@ def print_table(headers: list[str], rows: list[list[str]]) -> None:
         print(fmt.format(*padded))
 
 
+def print_comment(c: dict, indent: str = "    ", prefix: str = "") -> None:
+    """One comment: `<date>  @<who>: <first line>`, the rest of its lines under
+    it with a small fixed indent.
+
+    The continuation indent is fixed rather than hung under the text: comments
+    are where long rulings and closing summaries live, and a hanging indent
+    paid ~25 spaces of context on every one of their lines. `prefix` goes
+    before the date (`comment ls` puts the comment id there)."""
+    who = c.get("memberCreator", {}).get("username", "?")
+    date = c.get("date", "")[:10]
+    lines = (c.get("data", {}).get("text") or "").splitlines()
+    print(f"{indent}{prefix}{date}  @{who}: {lines[0] if lines else ''}")
+    for line in lines[1:]:
+        print(f"{indent}  {line}" if line else "")
+
+
 def print_card_detail(card: dict, comments: list[dict] | None = None,
-                      link: str | None = None) -> None:
+                      link: str | None = None, *, show_comments: bool = True,
+                      more_comments: bool = False) -> None:
     """Print a single card's full details compactly.
 
     `link` is the card's magnet (built by the caller, so this stays backend-
     agnostic). It is the discovery path for the feature — `card show` is what
     an agent already runs — and it fills the hole where a local card has no
     `shortUrl` to print. The `URL:` line is omitted when there is no shortUrl
-    rather than printed empty; an empty line was never informative."""
+    rather than printed empty; an empty line was never informative.
+
+    Comments are where a card's scope gets amended after it was written, and
+    agents skip them: they sit last, under a description that can run long,
+    and a reader that stops after the description (or pipes through `head`)
+    never learns they exist. So a card that has any announces them in the
+    header block, before the description. `show_comments=False` (the
+    `--no-comments` view) keeps that line and prints a count plus the command
+    that reads them, so hiding them never reads as "there are none".
+    `more_comments` means the caller fetched only the newest N and more exist;
+    the list then ends by saying so rather than looking complete."""
     print(f"  Card:    {card['name']}")
     print(f"  ID:      {card['id']}")
     if link:
@@ -111,6 +138,15 @@ def print_card_detail(card: dict, comments: list[dict] | None = None,
     due = card.get("due")
     if due:
         print(f"  Due:     {due_str(due, card.get('dueComplete', False))}")
+
+    if comments:
+        count = f"{len(comments)}{'+' if more_comments else ''}"
+        if show_comments:
+            print(f"  Comments: {count}, listed at the end"
+                  " (newest first; they can amend the description)")
+        else:
+            print(f"  Comments: {count}, not shown (--no-comments)."
+                  f" Read them: trello comment ls {short_id(card['id'])}")
 
     desc = card.get("desc", "").strip()
     if desc:
@@ -148,15 +184,10 @@ def print_card_detail(card: dict, comments: list[dict] | None = None,
             print("    -> view images: trello attachment view <card_id>"
                   " (downloads to local paths you can open/read)")
 
-    if comments:
-        print(f"  Comments ({len(comments)}):")
+    if comments and show_comments:
+        print(f"  Comments ({len(comments)}, newest first):")
         for c in comments:
-            who = c.get("memberCreator", {}).get("username", "?")
-            date = c.get("date", "")[:10]
-            text = c.get("data", {}).get("text", "")
-            lines = text.splitlines()
-            print(f"    {date}  @{who}: {lines[0] if lines else ''}")
-            if len(lines) > 1:
-                pad = " " * (len(date) + len(who) + 8)
-                for line in lines[1:]:
-                    print(f"    {pad}{line}")
+            print_comment(c)
+        if more_comments:
+            print(f"    ... older comments not shown. All of them:"
+                  f" trello comment ls {short_id(card['id'])} --limit 0")

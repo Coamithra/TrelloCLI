@@ -73,8 +73,8 @@ def get_board_cards(board_id: str, card_filter: str = "visible") -> list[dict]:
     return get_backend().get_board_cards(board_id, card_filter=card_filter)
 
 
-def get_cards_in_list(list_id: str, with_latest_comment: bool = False) -> list[dict]:
-    return get_backend().get_cards_in_list(list_id, with_latest_comment=with_latest_comment)
+def get_cards_in_list(list_id: str) -> list[dict]:
+    return get_backend().get_cards_in_list(list_id)
 
 
 def search_cards(board_id: str | None, query: str, *, list_id: str | None = None,

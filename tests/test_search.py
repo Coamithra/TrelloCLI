@@ -841,7 +841,7 @@ def test_cli_board_column_only_appears_cross_board(two_boards, store_root, capsy
     main.cmd_search(["scrollbar"])
     header = capsys.readouterr().out.splitlines()[0]
     assert "Board" not in header and header.split() == [
-        "ID", "List", "Activity", "Name", "Labels", "Due"]
+        "ID", "List", "Activity", "Name", "Cmts", "Labels", "Due"]
 
 
 def test_cli_json_is_unchanged_cross_board(two_boards, store_root, capsys,

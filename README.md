@@ -240,7 +240,7 @@ concurrency is out of scope (OS locks don't cross machines).
 ### Card
 
 ```
-trello card show <id> [--no-comments]  Show card detail (comments by default)
+trello card show <id> [--no-comments]  Show card detail and its newest 20 comments
 trello card ls <list> [--with-comment] Show cards in a list
 trello card add <list> <name> [desc]   Create a card
 trello card move <id> <list>           Move a card to a list
@@ -295,7 +295,7 @@ trello checklist item uncheck <card> <cl> <item> Mark item incomplete
 ### Comment
 
 ```
-trello comment ls <card>                  Show card comments
+trello comment ls <card> [--limit <n>]    Show card comments, newest first (50; 0 = all)
 trello comment add <card> <text>          Add a comment
 trello comment edit <card> <id> <text>    Edit a comment
 trello comment delete <card> <id>         Delete a comment
