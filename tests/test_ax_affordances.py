@@ -144,10 +144,12 @@ def test_limit_rejects_a_negative(big_board):
     assert "number" in str(e.value)
 
 
-def test_with_comment_and_archived_are_refused_together(board):
-    with pytest.raises(SystemExit) as e:
-        main.cmd_card(["ls", "--with-comment", "--archived"])
-    assert "cannot be combined" in str(e.value)
+def test_comments_and_archived_work_together(board, capsys):
+    be, bid, _lists = board
+    gone = main.api.get_board_cards(bid, card_filter="closed")[0]
+    be.add_comment(gone["id"], "Dropped: nobody calls it.")
+    main.cmd_card(["ls", "--comments", "--archived"])
+    assert "Dropped: nobody calls it." in capsys.readouterr().out
 
 
 # ── per-group help ───────────────────────────────────────────────────
@@ -472,3 +474,202 @@ def test_missing_board_points_at_the_store_and_the_recovery_command(store_root):
     assert store_root in msg
     assert "trello local root" in msg
     assert "--local-root" in msg
+
+
+# ── comments: agents skip them, so the surface has to put them in the way ──
+
+def _card_named(bid, name):
+    return [c for c in main.api.get_board_cards(bid) if c["name"] == name][0]
+
+
+def test_card_show_announces_comments_before_the_description(board, capsys):
+    """A reader that stops after the description (or pipes through `head`)
+    must still learn the card has a thread, and where it is."""
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    be.update_card(card["id"], desc="A long spec.\n" * 30)
+    be.add_comment(card["id"], "Scope change: Safari only.")
+    main.cmd_card(["show", card["id"]])
+    out = capsys.readouterr().out
+    assert out.index("Comments: 1, listed at the end") < out.index("Desc:")
+    assert "Comments (1, newest first):" in out
+    assert "Scope change: Safari only." in out
+
+
+def test_card_show_without_comments_adds_no_line(board, capsys):
+    _be, bid, _lists = board
+    main.cmd_card(["show", _card_named(bid, "Migrate database")["id"]])
+    assert "Comments" not in capsys.readouterr().out
+
+
+def test_no_comments_still_says_how_many_it_hid(board, capsys):
+    """`--no-comments` is advertised, so agents reach for it to save context;
+    hiding a thread must not read as there being none."""
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    be.add_comment(card["id"], "Scope change: Safari only.")
+    main.cmd_card(["show", card["id"], "--no-comments"])
+    out = capsys.readouterr().out
+    assert "Scope change" not in out
+    assert "Comments: 1, not shown (--no-comments)" in out
+    assert "trello comment ls" in out
+
+
+def test_no_comments_json_keeps_its_shape_and_warns_on_stderr(board, capsys, monkeypatch):
+    import json
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    be.add_comment(card["id"], "Scope change: Safari only.")
+    monkeypatch.setattr(main, "_JSON_MODE", True)
+    main.cmd_card(["show", card["id"], "--no-comments"])
+    cap = capsys.readouterr()
+    assert json.loads(cap.out)["comments"] == []
+    assert "1 comments not shown" in cap.err
+
+
+def test_comments_flag_is_an_accepted_no_op(board, capsys):
+    """Agents guess `--comments`; comments are already on, so it just works."""
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    be.add_comment(card["id"], "Scope change: Safari only.")
+    main.cmd_card(["show", card["id"], "--comments"])
+    assert "Scope change: Safari only." in capsys.readouterr().out
+
+
+def test_a_cut_thread_says_it_was_cut(board, capsys):
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    for i in range(main._SHOW_COMMENTS + 1):
+        be.add_comment(card["id"], f"note {i}")
+    main.cmd_card(["show", card["id"]])
+    out = capsys.readouterr().out
+    assert f"Comments: {main._SHOW_COMMENTS}+," in out
+    assert "older comments not shown" in out and "--limit 0" in out
+
+
+def test_a_thread_of_exactly_the_cap_is_not_called_cut(board, capsys):
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    for i in range(main._SHOW_COMMENTS):
+        be.add_comment(card["id"], f"note {i}")
+    main.cmd_card(["show", card["id"]])
+    out = capsys.readouterr().out
+    assert f"Comments: {main._SHOW_COMMENTS}," in out
+    assert "older comments not shown" not in out
+
+
+def test_grab_prints_the_card_it_got_including_comments(board, capsys):
+    """The skipped step was `card show` after `grab`: agents started work from
+    the title. The grab output now is the card."""
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    be.update_card(card["id"], desc="Session cookie is dropped.")
+    be.add_comment(card["id"], "Scope change: Safari only.")
+    main.cmd_grab([])
+    out = capsys.readouterr().out
+    assert "Grabbed: Fix login bug" in out
+    assert "Session cookie is dropped." in out
+    assert "Scope change: Safari only." in out
+
+
+def test_grab_json_carries_comments(board, capsys, monkeypatch):
+    import json
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    be.add_comment(card["id"], "Scope change: Safari only.")
+    monkeypatch.setattr(main, "_JSON_MODE", True)
+    main.cmd_grab([])
+    got = json.loads(capsys.readouterr().out)
+    assert got["name"] == "Fix login bug"
+    assert [c["data"]["text"] for c in got["comments"]] == ["Scope change: Safari only."]
+
+
+def test_comment_ls_is_not_silently_capped(board, capsys):
+    """It used to stop at 10 with no word; it is where the hints send you."""
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    for i in range(12):
+        be.add_comment(card["id"], f"note {i}")
+    main.cmd_comment(["ls", card["id"]])
+    out = capsys.readouterr().out
+    assert sum("note " in ln for ln in out.splitlines()) == 12
+    main.cmd_comment(["ls", card["id"], "--limit", "5"])
+    out = capsys.readouterr().out
+    assert sum("note " in ln for ln in out.splitlines()) == 5
+    assert "Showing the newest 5 comments. All of them: --limit 0" in out
+    main.cmd_comment(["ls", card["id"], "--limit", "0"])
+    assert sum("note " in ln for ln in capsys.readouterr().out.splitlines()) == 12
+
+
+def test_comment_ls_limit_rejects_nonsense(board):
+    _be, bid, _lists = board
+    with pytest.raises(SystemExit) as ei:
+        main.cmd_comment(["ls", _card_named(bid, "Fix login bug")["id"], "--limit", "-1"])
+    assert "--limit" in str(ei.value)
+
+
+# ── `card ls`: the bulk triage path, where comments went missing ──────
+
+def test_card_ls_counts_comments_in_a_column(board, capsys):
+    """A listing that looks complete hides the card whose present state lives
+    in its comments; the count makes that card stand out."""
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    be.add_comment(card["id"], "RULED: Safari only.")
+    be.add_comment(card["id"], "Built per the ruling.")
+    main.cmd_card(["ls"])
+    out = capsys.readouterr().out
+    assert "Cmts" in out.splitlines()[0]
+    row = next(ln for ln in out.splitlines() if "Fix login bug" in ln)
+    assert " 2 " in row
+    assert "1 of these cards have comments" in out and "--comments" in out
+
+
+def test_card_ls_says_nothing_when_no_card_has_comments(board, capsys):
+    main.cmd_card(["ls"])
+    assert "have comments" not in capsys.readouterr().out
+
+
+def test_card_ls_json_carries_the_count_and_warns_on_stderr(board, capsys, monkeypatch):
+    import json
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    be.add_comment(card["id"], "RULED: Safari only.")
+    monkeypatch.setattr(main, "_JSON_MODE", True)
+    main.cmd_card(["ls", "To Do"])
+    cap = capsys.readouterr()
+    got = {c["name"]: c for c in json.loads(cap.out)}
+    assert got["Fix login bug"]["badges"]["comments"] == 1
+    assert "comments" not in got["Fix login bug"]
+    assert "--comments" in cap.err
+
+
+@pytest.mark.parametrize("argv", [["ls", "--comments"], ["ls", "To Do", "--comments"],
+                                  ["ls", "--with-comment"]])
+def test_card_ls_comments_prints_whole_threads(argv, board, capsys):
+    """Board-wide `--with-comment` was silently ignored, and the per-list form
+    cut the newest comment to ~70 chars. Both forms now print every comment in
+    full; the old flag name still works."""
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    long = "RULED: " + "the spread is fixed at three tiers " * 5 + "and that is final."
+    be.add_comment(card["id"], "Filed.")
+    be.add_comment(card["id"], long + "\nSecond line of the ruling.")
+    main.cmd_card(argv)
+    out = capsys.readouterr().out
+    assert "and that is final." in out
+    assert "Second line of the ruling." in out
+    assert "Filed." in out
+    assert "have comments" not in out
+
+
+def test_card_ls_comments_json_gives_each_card_its_thread(board, capsys, monkeypatch):
+    import json
+    be, bid, _lists = board
+    card = _card_named(bid, "Fix login bug")
+    be.add_comment(card["id"], "RULED: Safari only.")
+    monkeypatch.setattr(main, "_JSON_MODE", True)
+    main.cmd_card(["ls", "--comments"])
+    got = {c["name"]: c for c in json.loads(capsys.readouterr().out)}
+    assert [c["data"]["text"] for c in got["Fix login bug"]["comments"]] == ["RULED: Safari only."]
+    assert got["Migrate database"]["comments"] == []

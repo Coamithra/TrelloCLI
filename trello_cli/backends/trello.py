@@ -267,7 +267,7 @@ class TrelloBackend(Backend):
     def get_board_cards(self, board_id: str, card_filter: str = "visible") -> list[dict]:
         return self._get(
             f"/boards/{board_id}/cards",
-            fields="id,name,shortUrl,labels,due,dueComplete,idList,idMembers,dateLastActivity,pos",
+            fields="id,name,shortUrl,labels,due,dueComplete,idList,idMembers,dateLastActivity,pos,badges",
             filter=card_filter,
         )
 
@@ -317,7 +317,7 @@ class TrelloBackend(Backend):
             # `idBoard` is what a cross-board caller attributes a hit with, so
             # it is requested unconditionally rather than only when unscoped.
             "card_fields": ("id,name,shortUrl,labels,due,dueComplete,idBoard,"
-                            "idList,idMembers,dateLastActivity,pos,desc,closed"),
+                            "idList,idMembers,dateLastActivity,pos,desc,closed,badges"),
             # The API's own default is 10 — far too few for "find my card", and
             # a silent truncation reads as "no such card".
             "cards_limit": _SEARCH_LIMIT,
@@ -334,20 +334,16 @@ class TrelloBackend(Backend):
             cards = [c for c in cards if not c.get("closed")]
         return cards
 
-    def get_cards_in_list(self, list_id: str,
-                          with_latest_comment: bool = False) -> list[dict]:
-        kw: dict[str, Any] = {
-            "fields": "id,name,shortUrl,labels,due,dueComplete,idMembers,dateLastActivity,pos",
-        }
-        if with_latest_comment:
-            kw["actions"] = "commentCard"
-            kw["actions_limit"] = "1"
-        return self._get(f"/lists/{list_id}/cards", **kw)
+    def get_cards_in_list(self, list_id: str) -> list[dict]:
+        return self._get(
+            f"/lists/{list_id}/cards",
+            fields="id,name,shortUrl,labels,due,dueComplete,idMembers,dateLastActivity,pos,badges",
+        )
 
     def get_card(self, card_id: str) -> dict:
         return self._get(
             f"/cards/{card_id}",
-            fields="id,name,desc,shortUrl,labels,due,dueComplete,idBoard,idList,idMembers,dateLastActivity",
+            fields="id,name,desc,shortUrl,labels,due,dueComplete,idBoard,idList,idMembers,dateLastActivity,badges",
             checklists="all",
             attachments="true",
             attachment_fields="id,name,url,mimeType,bytes,isUpload",
@@ -356,7 +352,7 @@ class TrelloBackend(Backend):
     def get_my_cards(self) -> list[dict]:
         return self._get(
             "/members/me/cards",
-            fields="id,name,shortUrl,labels,due,dueComplete,idBoard,idList,dateLastActivity",
+            fields="id,name,shortUrl,labels,due,dueComplete,idBoard,idList,dateLastActivity,badges",
         )
 
     def create_card(self, list_id: str, name: str, desc: str | None = None,

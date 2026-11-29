@@ -25,6 +25,7 @@ from .fmt import (
     is_image,
     label_str,
     print_card_detail,
+    print_comment,
     print_json,
     print_table,
     short_id,
@@ -125,8 +126,10 @@ Find:
 
 Workflow:
   grab [--from "To Do"]         Atomically claim the top card of a list and move
-       [--to "Doing"]           it to another, returning the card it got you
-                                (--json for the full dict). Use it when several
+       [--to "Doing"]           it to another, then print that card in full:
+                                description, checklists and comments, as
+                                `card show` would (--json for the dict, with a
+                                `comments` key). Use it when several
                                 agents grab the top ticket at once: no two get
                                 the same card. Exit 1 if there's nothing to grab.
                                 Local: truly atomic (store lock). Trello: faked
@@ -136,8 +139,9 @@ Workflow:
                                 rival's.
 
 Card:
-  card show <card_id> [--no-comments]  Show card details (comments included by default)
-  card ls [<list>] [--with-comment]    Show cards. With a list: that column.
+  card show <card_id> [--no-comments]  Show card details and its newest 20 comments
+                                       (read them: they often amend the description)
+  card ls [<list>] [--comments]        Show cards. With a list: that column.
           [--archived] [--limit <n>]   Without one: every card on the board,
                                        with a List column, capped at 50 to keep
                                        big boards from flooding your context
@@ -146,6 +150,11 @@ Card:
                                        all). --archived shows archived cards
                                        instead of open ones (that's how you
                                        find a card to unarchive).
+                                       The Cmts column counts each card's
+                                       comments, which often overrule its
+                                       description; --comments prints them in
+                                       full (with --json: a `comments` key per
+                                       card, the same one `card show` gives).
                                        Looking for a card by keyword rather than
                                        listing a column? Use `search <query>`.
   card add <list> <name> [desc] Create a card at the top (--bottom to append)
@@ -203,7 +212,8 @@ Checklist:
 
 Comment:
   comment add <card_id> <text>              Add a comment
-  comment ls <card_id>                      Show card comments
+  comment ls <card_id> [--limit <n>]        Show card comments, newest first
+                                            (50; --limit 0 for all)
   comment edit <card_id> <comment_id> <text> Edit a comment
   comment delete <card_id> <comment_id>      Delete a comment
 
@@ -1048,16 +1058,55 @@ def cmd_activity(args: list[str]) -> None:
 # ── Card subcommands ────────────────────────────────────────────────
 
 
+# How many comments `card show` (and `grab`) print. The newest N, with a footer
+# when there are more, so a long thread can't flood the caller's context and a
+# cut one never reads as complete.
+_SHOW_COMMENTS = 20
+
+
+def _card_comments(card_id: str) -> tuple[list[dict], bool]:
+    """The newest `_SHOW_COMMENTS` comments and whether older ones exist.
+
+    One over the cap is fetched so "exactly 20" and "more than 20" differ."""
+    got = api.get_comments(card_id, limit=_SHOW_COMMENTS + 1)
+    return got[:_SHOW_COMMENTS], len(got) > _SHOW_COMMENTS
+
+
+def _print_card_with_comments(card: dict, *, show_comments: bool = True) -> None:
+    """The `card show` body, shared with `grab`: the card read fresh plus its
+    comments, in JSON or formatted mode.
+
+    Under `--no-comments` the comments are still fetched, for the count: an
+    agent that reaches for the flag to save context must still learn that a
+    card has a thread it chose not to read. The JSON shape is unchanged
+    (`comments: []` when hidden); the count and the truncation notice go to
+    stderr there, the split `card ls` uses for its own notice."""
+    comments, more = _card_comments(card["id"])
+    if _is_json():
+        print_json({**card, "comments": comments if show_comments else []})
+        if comments and not show_comments:
+            print(f"{len(comments)}{'+' if more else ''} comments not shown "
+                  f"(--no-comments). Read them: trello comment ls "
+                  f"{short_id(card['id'])}", file=sys.stderr)
+        elif more:
+            print(f"Showing the newest {_SHOW_COMMENTS} comments. All of them: "
+                  f"trello comment ls {short_id(card['id'])} --limit 0",
+                  file=sys.stderr)
+        return
+    print_card_detail(card, comments, link=_card_magnet(card),
+                      show_comments=show_comments, more_comments=more)
+
+
 def _card_show(args: list[str]) -> None:
-    positional, flags = _parse_flags(args, bool_flags=("--no-comments",))
+    # `--comments` is accepted and does nothing: agents guess it (comments
+    # feel opt-in elsewhere), and they are already on by default here.
+    positional, flags = _parse_flags(args, bool_flags=("--no-comments", "--comments"))
     if not positional:
         raise SystemExit("Usage: trello card show <card_id> [--no-comments]")
+    if flags.get("--no-comments") and flags.get("--comments"):
+        raise SystemExit("--comments and --no-comments contradict each other.")
     card = api.get_card(_resolve_card(positional[0], include_closed=True))
-    comments = [] if flags.get("--no-comments") else api.get_comments(card["id"], limit=20)
-    if _is_json():
-        print_json({**card, "comments": comments})
-        return
-    print_card_detail(card, comments, link=_card_magnet(card))
+    _print_card_with_comments(card, show_comments=not flags.get("--no-comments"))
 
 
 def _card_magnet(card: dict) -> str | None:
@@ -1208,15 +1257,79 @@ def cmd_open(args: list[str]) -> None:
         _board_show([])
 
 
+def _comment_count(c: dict) -> int:
+    """A listed card's comment count, from Trello's own `badges.comments`
+    (the local store computes the same key)."""
+    return int((c.get("badges") or {}).get("comments") or 0)
+
+
+def _cmts(c: dict) -> str:
+    n = _comment_count(c)
+    return str(n) if n else ""
+
+
 def _card_row(c: dict) -> list[str]:
     """One table row for a card (shared by `card ls` and `card mine`)."""
     return [
         short_id(c["id"]),
         (c.get("dateLastActivity") or "")[:10],
         truncate(c["name"], 50),
+        _cmts(c),
         label_str(c.get("labels", [])),
         due_str(c.get("due"), c.get("dueComplete", False)),
     ]
+
+
+_CARD_ROW_HEADERS = ["ID", "Activity", "Name", "Cmts", "Labels", "Due"]
+
+
+def _emit_card_listing(cards: list[dict], headers: list[str],
+                       rows: list[list[str]], note: str,
+                       with_comments: bool) -> None:
+    """Print a `card ls` result, table or JSON, with its comments story.
+
+    A listing looks complete, so agents triaging a board from it never learn
+    that a card's later rulings live in its comments: a field that is absent
+    is invisible. So every listing carries the count (the `Cmts` column, and
+    `badges.comments` in JSON), and when any listed card has comments and the
+    caller did not ask for them, it says so in a footer. `with_comments`
+    (`--comments`) fetches each commented card's thread in full, newest first,
+    capped per card like `card show`: under JSON each card gains the same
+    `comments` key `card show` gives it."""
+    commented = [c for c in cards if _comment_count(c)]
+    threads = ({c["id"]: _card_comments(c["id"]) for c in commented}
+               if with_comments else {})
+    hint = (
+        f"{len(commented)} of these cards have comments (Cmts). Comments can "
+        f"amend or overrule a description: add --comments to read them in full."
+    ) if commented and not with_comments else ""
+    if _is_json():
+        if with_comments:
+            cards = [{**c, "comments": threads.get(c["id"], ([], False))[0]}
+                     for c in cards]
+        print_json(cards)
+        # stdout stays a clean JSON array, so notices go to stderr — visible
+        # to a human or an agent reading combined output, invisible to `| jq`.
+        for msg in (note, hint):
+            if msg:
+                print(msg, file=sys.stderr)
+        return
+    print_table(headers, rows)
+    if note:
+        print(f"\n  {note}")
+    if threads:
+        print()
+        print("  Comments (newest first):")
+        for c in commented:
+            comments, more = threads[c["id"]]
+            print(f"    {short_id(c['id'])}  {truncate(c['name'], 60)}")
+            for cm in comments:
+                print_comment(cm, indent="      ")
+            if more:
+                print(f"      ... older comments not shown. All of them: "
+                      f"trello comment ls {short_id(c['id'])} --limit 0")
+    if hint:
+        print(f"\n  {hint}")
 
 
 # How many cards a board-wide `card ls` prints before it stops and tells you how
@@ -1228,7 +1341,8 @@ def _card_row(c: dict) -> list[str]:
 _BOARD_LS_LIMIT = 50
 
 
-def _card_ls_board(board_id: str, archived: bool, limit: int) -> None:
+def _card_ls_board(board_id: str, archived: bool, limit: int,
+                   with_comments: bool) -> None:
     """Every card on the board in one table, with the list each one is in.
 
     `card ls` used to require a list, but "show me the cards on this board" is
@@ -1258,15 +1372,7 @@ def _card_ls_board(board_id: str, archived: bool, limit: int) -> None:
         f'Narrow with: trello card ls "<list>"   ·   all of them: --limit 0'
     ) if len(shown) < total else ""
 
-    if _is_json():
-        print_json(shown)
-        # stdout stays a clean JSON array, so the truncation notice goes to
-        # stderr — visible to a human or an agent reading combined output,
-        # invisible to `| jq`.
-        if note:
-            print(note, file=sys.stderr)
-        return
-    if not cards:
+    if not cards and not _is_json():
         print("No archived cards." if archived else "No cards on this board.")
         return
     rows = [
@@ -1275,24 +1381,26 @@ def _card_ls_board(board_id: str, archived: bool, limit: int) -> None:
             truncate(names.get(c.get("idList"), "?"), 18),
             (c.get("dateLastActivity") or "")[:10],
             truncate(c["name"], 50),
+            _cmts(c),
             label_str(c.get("labels", [])),
             due_str(c.get("due"), c.get("dueComplete", False)),
         ]
         for c in shown
     ]
-    print_table(["ID", "List", "Activity", "Name", "Labels", "Due"], rows)
-    if note:
-        print(f"\n  {note}")
+    _emit_card_listing(
+        shown, ["ID", "List", "Activity", "Name", "Cmts", "Labels", "Due"],
+        rows, note, with_comments)
 
 
 def _card_ls(args: list[str]) -> None:
+    # `--with-comment` is the flag's old name, kept working for callers and
+    # transcripts that already use it.
     positional, flags = _parse_flags(
-        args, bool_flags=("--with-comment", "--archived"), value_flags=("--limit",)
+        args, bool_flags=("--comments", "--with-comment", "--archived"),
+        value_flags=("--limit",)
     )
-    with_comment = bool(flags.get("--with-comment"))
+    with_comments = bool(flags.get("--comments") or flags.get("--with-comment"))
     archived = bool(flags.get("--archived"))
-    if with_comment and archived:
-        raise SystemExit("--with-comment cannot be combined with --archived.")
     raw_limit = flags.get("--limit")
     # `.isdigit()` and not `lstrip("-").isdigit()`: a negative used to pass here
     # and then read as "no limit" downstream, which is what 0 is documented for.
@@ -1303,7 +1411,7 @@ def _card_ls(args: list[str]) -> None:
     board_id = _require_board()
     if not positional:
         limit = _BOARD_LS_LIMIT if raw_limit is None else int(raw_limit)
-        _card_ls_board(board_id, archived, limit)
+        _card_ls_board(board_id, archived, limit, with_comments)
         return
     list_id = _resolve_list(board_id, " ".join(positional))
     if archived:
@@ -1313,7 +1421,7 @@ def _card_ls(args: list[str]) -> None:
         ]
         cards.sort(key=lambda c: c.get("pos", 0))
     else:
-        cards = api.get_cards_in_list(list_id, with_latest_comment=with_comment)
+        cards = api.get_cards_in_list(list_id)
     # A named column is a size the caller already chose, so this view has no
     # default cap — but an explicit --limit still has to be honoured, not
     # silently accepted and ignored.
@@ -1322,28 +1430,8 @@ def _card_ls(args: list[str]) -> None:
         cards = cards[: int(raw_limit)]
     note = f"Showing {len(cards)} of {total} cards. Raise or drop with --limit <n>." \
         if len(cards) < total else ""
-    if _is_json():
-        print_json(cards)
-        if note:
-            print(note, file=sys.stderr)
-        return
-    rows = [_card_row(c) for c in cards]
-    print_table(["ID", "Activity", "Name", "Labels", "Due"], rows)
-    if note:
-        print(f"\n  {note}")
-    if with_comment:
-        print()
-        print("  Latest comments:")
-        for c in cards:
-            actions = c.get("actions") or []
-            if not actions:
-                continue
-            a = actions[0]
-            text = (a.get("data", {}).get("text") or "").splitlines()
-            first = text[0] if text else ""
-            who = a.get("memberCreator", {}).get("username", "?")
-            date = (a.get("date") or "")[:10]
-            print(f"    {short_id(c['id'])}  {date} @{who}: {truncate(first, 70)}")
+    _emit_card_listing(cards, _CARD_ROW_HEADERS, [_card_row(c) for c in cards],
+                       note, with_comments)
 
 
 def _card_add(args: list[str]) -> None:
@@ -1629,7 +1717,7 @@ def _card_mine(_args: list[str]) -> None:
         print_json(cards)
         return
     rows = [_card_row(c) for c in cards]
-    print_table(["ID", "Activity", "Name", "Labels", "Due"], rows)
+    print_table(_CARD_ROW_HEADERS, rows)
 
 
 def cmd_card(args: list[str]) -> None:
@@ -1987,28 +2075,48 @@ def _comment_add(args: list[str]) -> None:
     print("Comment added.")
 
 
+# `comment ls` is what the `card show` hints send you to for the whole thread,
+# so its cap is generous, and it says when it stopped instead of ending quietly.
+_COMMENT_LS_LIMIT = 50
+# What `--limit 0` ("all of them") asks for: Trello's ceiling for card actions.
+_COMMENT_LS_ALL = 1000
+
+
 def _comment_ls(args: list[str]) -> None:
-    if not args:
-        raise SystemExit("Usage: trello comment ls <card_id>")
-    comments = api.get_comments(_resolve_card(args[0]))
+    # An invented flag where the card belongs (`--card X`) gets the resolver's
+    # "values are positional" message, which `_parse_flags`' bare "Unknown
+    # flag" lacks — the message this verb gave before it took a flag.
+    if args and args[0].startswith("--") and args[0] not in ("--limit", "--"):
+        _reject_flag_value(args[0], "card ID")
+    positional, flags = _parse_flags(args, value_flags=("--limit",))
+    if not positional:
+        raise SystemExit("Usage: trello comment ls <card_id> [--limit <n>]")
+    raw_limit = flags.get("--limit")
+    if raw_limit is not None and not str(raw_limit).isdigit():
+        raise SystemExit(
+            f"--limit takes a number of 0 or more (0 for all), got {raw_limit!r}."
+        )
+    limit = _COMMENT_LS_LIMIT if raw_limit is None else int(raw_limit)
+    card_id = _resolve_card(positional[0])
+    if limit <= 0:
+        comments, more = api.get_comments(card_id, limit=_COMMENT_LS_ALL), False
+    else:
+        got = api.get_comments(card_id, limit=limit + 1)
+        comments, more = got[:limit], len(got) > limit
+    note = (f"Showing the newest {limit} comment{'' if limit == 1 else 's'}. "
+            f"All of them: --limit 0" if more else "")
     if _is_json():
         print_json(comments)
+        if note:
+            print(note, file=sys.stderr)
         return
     if not comments:
         print("  No comments.")
         return
     for c in comments:
-        data = c.get("data", {})
-        who = c.get("memberCreator", {}).get("username", "?")
-        date = c.get("date", "")[:10]
-        cid = short_id(c["id"])
-        text = data.get("text", "")
-        lines = text.splitlines()
-        print(f"  {cid}  {date}  @{who}: {lines[0] if lines else ''}")
-        if len(lines) > 1:
-            pad = " " * (len(cid) + len(date) + len(who) + 8)
-            for line in lines[1:]:
-                print(f"  {pad}{line}")
+        print_comment(c, indent="  ", prefix=f"{short_id(c['id'])}  ")
+    if note:
+        print(f"\n  {note}")
 
 
 def _comment_edit(args: list[str]) -> None:
@@ -3086,14 +3194,22 @@ def cmd_grab(args: list[str]) -> None:
     if src_id == dst_id:
         raise SystemExit("--from and --to resolve to the same list.")
     card = api.grab_top_card(src_id, dst_id)
-    if _is_json():
-        print_json(card)
-        if card is None:
-            sys.exit(1)
-        return
     if card is None:
-        print(f"Nothing to grab in '{src_name}'.")
+        if _is_json():
+            print_json(None)
+        else:
+            print(f"Nothing to grab in '{src_name}'.")
         sys.exit(1)
+    # The grab is done; everything below is reading the card back. It prints
+    # the whole card, comments included, because the next thing a grabber
+    # needs is to read it, and a separate `card show` is the step agents skip:
+    # they started work from the title and never saw the comment that changed
+    # the scope. Read fresh rather than trusting the grab's dict (Trello's is
+    # field-narrowed), with the transient `claimId` carried over.
+    detail = {**card, **api.get_card(card["id"])}
+    if _is_json():
+        _print_card_with_comments(detail)
+        return
     names = {l["id"]: l["name"] for l in api.get_lists(board_id)}
     print(f"Grabbed: {card['name']}")
     print(f"  ID:    {short_id(card['id'])} ({card['id']})")
@@ -3104,6 +3220,8 @@ def cmd_grab(args: list[str]) -> None:
     claim = card.get("claimId")
     if claim:
         print(f"  Claim: {claim} (the claim comment with this id on the card is yours)")
+    print()
+    _print_card_with_comments(detail)
 
 
 # ── Find ────────────────────────────────────────────────────────────
@@ -3278,11 +3396,12 @@ def cmd_search(args: list[str]) -> None:
             truncate(names.get(c.get("idList"), "?"), 18),
             (c.get("dateLastActivity") or "")[:10],
             truncate(c["name"], 50),
+            _cmts(c),
             label_str(c.get("labels", [])),
             due_str(c.get("due"), c.get("dueComplete", False)),
         ]
     if board_id:
-        print_table(["ID", "List", "Activity", "Name", "Labels", "Due"],
+        print_table(["ID", "List", "Activity", "Name", "Cmts", "Labels", "Due"],
                     [row_of(c) for c in cards])
     else:
         board_names = {b["id"]: b["name"]
@@ -3292,7 +3411,8 @@ def cmd_search(args: list[str]) -> None:
             row = row_of(c)
             row.insert(1, truncate(board_names.get(c.get("idBoard"), "?"), 16))
             rows.append(row)
-        print_table(["ID", "Board", "List", "Activity", "Name", "Labels", "Due"],
+        print_table(["ID", "Board", "List", "Activity", "Name", "Cmts", "Labels",
+                     "Due"],
                     rows)
 
     # A hit in a description/comment/checklist is an unexplained row without the

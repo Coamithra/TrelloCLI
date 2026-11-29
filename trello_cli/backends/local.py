@@ -799,6 +799,9 @@ class LocalBackend(Backend):
         out = dict(card)
         out["labels"] = [by_id[i] for i in card.get("idLabels", []) if i in by_id]
         out.pop("idLabels", None)
+        # The count survives the strip, under Trello's own key for it, so a
+        # listing can say a card has a thread without carrying the thread.
+        out["badges"] = {"comments": len(card.get("comments") or [])}
         out.pop("comments", None)
         return out
 
@@ -1287,8 +1290,7 @@ class LocalBackend(Backend):
             out.append(enriched)
         return out
 
-    def get_cards_in_list(self, list_id: str,
-                          with_latest_comment: bool = False) -> list[dict]:
+    def get_cards_in_list(self, list_id: str) -> list[dict]:
         board_id, _ = self._locate_list(list_id)
         cards = [
             c for c in self.store.cards(board_id)
@@ -1296,15 +1298,7 @@ class LocalBackend(Backend):
         ]
         cards.sort(key=lambda c: c.get("pos", 0))
         by_id = {lb["id"]: lb for lb in self._load_labels(board_id)}
-        out = []
-        for c in cards:
-            enriched = self._enrich_card(board_id, c, by_id)
-            if with_latest_comment:
-                latest = sorted(c.get("comments", []),
-                                key=lambda x: x.get("date", ""), reverse=True)[:1]
-                enriched["actions"] = latest
-            out.append(enriched)
-        return out
+        return [self._enrich_card(board_id, c, by_id) for c in cards]
 
     def get_card(self, card_id: str) -> dict:
         board_id, card = self._load_card(card_id)

@@ -63,8 +63,7 @@ class Backend(ABC):
     def get_board_cards(self, board_id: str, card_filter: str = "visible") -> list[dict]: ...
 
     @abstractmethod
-    def get_cards_in_list(self, list_id: str,
-                          with_latest_comment: bool = False) -> list[dict]: ...
+    def get_cards_in_list(self, list_id: str) -> list[dict]: ...
 
     @abstractmethod
     def search_cards(self, board_id: str | None, query: str, *,
