@@ -51,7 +51,7 @@ DEFAULT_LISTS = ("To Do", "Doing", "Done")
 # positions (the default / classic behavior); the others re-sort existing cards
 # and auto-place every card that lands in the list — on create, and on a move or
 # unarchive that didn't name an explicit `pos`. Local-backend only — Trello has
-# no native per-list sort field (see CLAUDE.md / DESIGN.md).
+# no native per-list sort field (see docs/local-store.md / DESIGN.md).
 #
 # "created" and "activity" are two different clocks and users mean both by
 # "newest": `created-*` orders by when the card was made, `activity-*` by when it
@@ -944,9 +944,10 @@ class LocalBackend(Backend):
 
         `board_id` overrides where the snapshot lands — `export --to local --fork`
         passes a fresh `new_id()` so the copy becomes a board in its own right
-        instead of the source's mirror. Only the BOARD id changes; list / card /
-        label / comment / checklist ids are still preserved, so the snapshot's
-        internal cross-references keep resolving. Because the id is fresh there is
+        instead of the source's mirror. Only the BOARD id changes here; list / card /
+        label / comment / checklist ids are written as given (the `export` command
+        re-ids them first, in `_fork_snapshot`), so the snapshot's internal
+        cross-references keep resolving. Because the id is fresh there is
         nothing to overwrite or prune, and no future export will ever find this
         board again — the fork is permanently orphaned from its source. The caller
         must mint the id *before* downloading attachment blobs: the board id is a
