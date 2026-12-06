@@ -681,6 +681,144 @@ def test_fork_flag_misuse_is_refused(args, expected):
     assert expected in str(e.value)
 
 
+# ── export --to local refuses to destroy local work ───────────────────
+#
+# A mirror re-export overwrites the board in place and prunes every card the
+# snapshot lacks. On a board that has been worked on locally since its last
+# export, that silently deletes the local cards; the guard refuses instead,
+# unless --discard-local says the caller means it.
+
+LOCAL_CARD = "Idea written in the local store"
+
+
+def _mirror_with_local_card(export_cli):
+    """A mirror of the source, then one card created on it locally."""
+    from trello_cli.backends.local import LocalBackend
+
+    backend = export_cli([])
+    card = backend.create_card(SRC_LIST, LOCAL_CARD)
+    backend.add_comment(card["id"], "a local thought")
+    cl = backend.create_checklist(card["id"], "Plan")
+    backend.add_checkitem(cl["id"], "step")
+    assert isinstance(backend, LocalBackend)
+    return backend, card
+
+
+def test_reexport_of_an_untouched_mirror_still_refreshes(export_cli):
+    """No local work, no friction: a card deleted at the source is pruned
+    silently, exactly as before the guard."""
+    export_cli([])
+    board, lists, labels, cards = _snapshot()
+    gone = dict(cards[0], id="333333333333333333333333", name="deleted upstream")
+    export_cli([], (board, lists, labels, cards + [gone]))
+    backend = export_cli([], (board, lists, labels, cards))
+    assert [c["id"] for c in backend.get_board_cards(SRC_BID, "all")] == [SRC_CARD]
+
+
+def test_reexport_refuses_to_delete_a_locally_created_card(export_cli):
+    backend, card = _mirror_with_local_card(export_cli)
+    with pytest.raises(SystemExit) as e:
+        export_cli([])
+    msg = str(e.value)
+    assert "1 card(s) exist only in the local store and would be deleted" in msg
+    assert "1 comment(s), 1 checklist item(s)" in msg
+    assert LOCAL_CARD in msg
+    assert "--discard-local" in msg and "--fork" in msg
+    # Nothing was written: the local card is still there.
+    assert backend.store.card_file(SRC_BID, card["id"]).exists()
+
+
+def test_reexport_refuses_to_overwrite_a_locally_edited_card(export_cli):
+    backend = export_cli([])
+    backend.add_comment(SRC_CARD, "added here, not at the source")
+    with pytest.raises(SystemExit) as e:
+        export_cli([])
+    msg = str(e.value)
+    assert "1 card(s) were changed in the local store since the last export" in msg
+    assert "A card" in msg and "exist only" not in msg
+    comments = backend.get_comments(SRC_CARD)
+    assert any("added here" in c["data"]["text"] for c in comments)
+
+
+def test_discard_local_replaces_the_board_and_reports_it(export_cli, capsys,
+                                                         monkeypatch):
+    from trello_cli import main
+
+    backend, card = _mirror_with_local_card(export_cli)
+    backend.add_comment(SRC_CARD, "local edit")
+    capsys.readouterr()
+    monkeypatch.setattr(main, "_JSON_MODE", True)
+    export_cli(["--discard-local"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["discarded"] == {"localOnly": 1, "modified": 1}
+    assert not backend.store.card_file(SRC_BID, card["id"]).exists()
+    # The import is the new baseline: the next re-export has nothing to refuse.
+    export_cli([])
+    assert json.loads(capsys.readouterr().out)["discarded"] == {
+        "localOnly": 0, "modified": 0}
+
+
+def test_discard_local_is_reported_in_text_mode(export_cli, capsys):
+    _mirror_with_local_card(export_cli)
+    capsys.readouterr()
+    export_cli(["--discard-local"])
+    assert ("discarded local work: 1 local-only card(s) deleted, "
+            "0 locally edited card(s) overwritten") in capsys.readouterr().out
+
+
+def test_without_an_export_record_every_missing_card_counts(export_cli):
+    """A log trimmed past the last import can't tell a card deleted at the
+    source from one made here, so it errs on keeping the card."""
+    board, lists, labels, cards = _snapshot()
+    other = dict(cards[0], id="333333333333333333333333", name="only in the store")
+    backend = export_cli([], (board, lists, labels, cards + [other]))
+    backend.store.tail_activity(SRC_BID, 0)
+    with pytest.raises(SystemExit) as e:
+        export_cli([], (board, lists, labels, cards))
+    assert "no record of an earlier export" in str(e.value)
+    assert "only in the store" in str(e.value)
+
+
+def test_fork_ignores_local_work_on_the_mirror(export_cli):
+    """A fork lands on a fresh id, so the mirror's local work is neither
+    checked nor touched."""
+    backend, card = _mirror_with_local_card(export_cli)
+    export_cli(["--fork"])
+    assert len(backend.get_boards()) == 2
+    assert backend.store.card_file(SRC_BID, card["id"]).exists()
+
+
+def test_import_board_rechecks_under_the_lock(board):
+    """The command checks early, but import_board is the authority: a write
+    that lands between the two is caught here."""
+    from trello_cli.backends.local import LocalChangesError
+
+    backend, bid, lists = board
+    local = backend.create_card(lists[0]["id"], "made locally")
+    snap_board = {"id": bid, "name": "Test Board", "desc": "", "closed": False}
+    snap_lists = [{"id": l["id"], "name": l["name"], "pos": l["pos"],
+                   "closed": False} for l in lists]
+    with pytest.raises(LocalChangesError) as e:
+        backend.import_board(snap_board, snap_lists, [], [])
+    assert [c["id"] for c in e.value.report["localOnly"]] == [local["id"]]
+    assert backend.store.card_file(bid, local["id"]).exists()
+
+    out = backend.import_board(snap_board, snap_lists, [], [], discard_local=True)
+    assert out["discarded"]["localOnly"] == 1
+    assert not backend.store.card_file(bid, local["id"]).exists()
+
+
+@pytest.mark.parametrize("args, expected", [
+    (["--fork", "--discard-local"], "no effect with --fork"),
+    (["--to", "trello", "--discard-local"], "never overwrites"),
+])
+def test_discard_local_misuse_is_refused(args, expected):
+    from trello_cli import main
+    with pytest.raises(SystemExit) as e:
+        main.cmd_export(args)
+    assert expected in str(e.value)
+
+
 # ── per-list auto-sort: creation clock, aliases, arrivals ─────────────
 
 def test_new_card_stamps_date_created(board):

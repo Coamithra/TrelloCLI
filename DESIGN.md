@@ -270,6 +270,16 @@ whose url is already store-relative (an http source serves them from its own
 store) — the skip that is correct for a mirror, whose source id *is* its
 destination id, is a cross-link for a fork.
 
+### Re-export onto local work — refuse unless `--discard-local`
+
+A mirror's refresh overwrites the board in place and prunes every card the snapshot lacks. That is right while the local copy is only a snapshot, and silently destructive once a board has moved off its source and is worked on locally: every card created there since is deleted, and every edit or comment on a card the source also has is overwritten. Agents re-pull a board when a doc or habit tells them to, so the command refuses instead, and `--discard-local` is the explicit "I mean it".
+
+The question the guard has to answer is which cards hold local work, and the **activity log** answers it: every local card mutation logs the card id, and every import logs `importBoard`, so the cards touched after the board's last `importBoard` entry are exactly the local work. That keeps the guard free of new state and lets a pure mirror keep refreshing without friction: a card the snapshot lacks and nobody touched locally was deleted at the source, and pruning it is the point of a refresh. Two cheaper signals were rejected. Refusing whenever the snapshot lacks any local card would fire on every upstream deletion and teach agents to pass the flag by reflex. Comparing `dateLastActivity` misses edits that do not stamp it (`add_label_to_card`, `create_checklist`) and edits made on both sides when the source's is newer. Where the log can't answer, the guard errs toward keeping: with no `importBoard` entry (a log trimmed past it by `local gc --activity-keep`), every card the snapshot lacks counts as local. Local work the log never recorded (a log entry dropped when the log stayed locked, or a store edited by hand) is not seen.
+
+The check runs twice: once in `export` before the attachment blobs download, so a refusal costs one snapshot read, and again inside `import_board` under the store lock, so a write landing in between is still caught. A fork is never checked, since its fresh board id has nothing to overwrite.
+
+The guard covers **cards only**. Lists, labels and the board's name and closed state are still replaced by the source's without a check: the log does record local changes to them, but the same rule would refuse on every list archived or label deleted at the source (the snapshot has open lists only), which is the reflex-teaching false positive the card rule avoids. What a card holds is the work worth a refusal; a card in a locally made list is caught as local work on its own.
+
 ### `export --to trello` (reverse import) — create-new-each-time
 
 The reverse pushes the local store *up* to Trello. The asymmetry vs `--to local`:

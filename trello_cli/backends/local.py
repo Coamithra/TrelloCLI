@@ -555,6 +555,21 @@ def _safe_component(name: str) -> str:
     return name or "file"
 
 
+class LocalChangesError(SystemExit):
+    """`import_board` refused to overwrite a board that holds local work.
+
+    `report` is `LocalBackend.local_changes`'s answer, so the `export` command
+    can say exactly what would have been lost; the plain message is only a
+    fallback for a caller that doesn't catch it."""
+
+    def __init__(self, report: dict) -> None:
+        super().__init__(
+            "Refusing to overwrite a local board that has local changes "
+            "(pass discard_local=True to import_board to replace it anyway)."
+        )
+        self.report = report
+
+
 class LocalBackend(Backend):
     def __init__(self, root: str) -> None:
         self.store = LocalStore(root)
@@ -928,8 +943,65 @@ class LocalBackend(Backend):
             "dateLastActivity": card.get("dateLastActivity") or now_iso(),
         }
 
+    def local_changes(self, board_id: str, card_ids: set[str]) -> dict:
+        """The local work that importing a snapshot holding exactly `card_ids`
+        onto `board_id` would destroy. Read-only.
+
+        The activity log is the record: every local card mutation logs the card's
+        id, and every import logs `importBoard`. A card is local work if it was
+        touched in the log after the board's last `importBoard` entry, and then it
+        is either `localOnly` (not in the snapshot: the prune would delete it,
+        with its comments, checklists and attachment blobs) or `modified` (in the
+        snapshot: the source's version would overwrite it). A card that is
+        missing from the snapshot but untouched since the last import was deleted
+        at the source, and pruning it is what a mirror refresh is for.
+
+        With no `importBoard` entry (a board made locally, or a log trimmed past
+        its last import by `local gc --activity-keep`) nothing is known to have
+        come from the source, so every card the snapshot lacks counts as
+        `localOnly`, and every card the whole log touched as `modified`. A board
+        that does not exist yet (a first export, or a fork's fresh id) has
+        nothing to lose."""
+        report: dict = {"board": None, "since": None,
+                        "localOnly": [], "modified": []}
+        board_file = self.store.board_file(board_id)
+        if not board_file.exists():
+            return report
+        meta = read_json(board_file, {}) or {}
+        report["board"] = {"id": board_id, "name": meta.get("name", "")}
+        entries = self.store.read_activity(board_id)
+        start = 0
+        for i, entry in enumerate(entries):
+            if entry.get("type") == "importBoard":
+                start = i + 1
+                report["since"] = entry.get("date")
+        touched: set[str] = set()
+        for entry in entries[start:]:
+            card = (entry.get("data") or {}).get("card")
+            if isinstance(card, dict) and card.get("id"):
+                touched.add(card["id"])
+        for card in self.store.cards(board_id):
+            cid = card["id"]
+            if cid not in card_ids:
+                if report["since"] is None or cid in touched:
+                    report["localOnly"].append({
+                        "id": cid,
+                        "name": card.get("name", ""),
+                        "closed": _as_bool(card.get("closed", False)),
+                        "comments": len(card.get("comments") or []),
+                        "checkItems": sum(len(cl.get("checkItems") or [])
+                                          for cl in card.get("checklists") or []),
+                        "attachments": len(card.get("attachments") or []),
+                    })
+            elif cid in touched:
+                report["modified"].append({"id": cid, "name": card.get("name", "")})
+        for key in ("localOnly", "modified"):
+            report[key].sort(key=lambda c: (c["name"].lower(), c["id"]))
+        return report
+
     def import_board(self, board: dict, lists: list[dict], labels: list[dict],
-                     cards: list[dict], *, board_id: str | None = None) -> dict:
+                     cards: list[dict], *, board_id: str | None = None,
+                     discard_local: bool = False) -> dict:
         """Write a board pulled from another backend into the local store.
 
         Local-only — not part of the `Backend` ABC; the `export` command targets
@@ -952,8 +1024,17 @@ class LocalBackend(Backend):
         board again — the fork is permanently orphaned from its source. The caller
         must mint the id *before* downloading attachment blobs: the board id is a
         path component (`<root>/<bid>/attachments/<cardId>/`), so minting it here
-        would strand every blob under the source id."""
+        would strand every blob under the source id.
+
+        Overwriting a board that has local work (see `local_changes`) raises
+        `LocalChangesError` before anything is written, unless `discard_local`.
+        The check runs here, under the store lock, so a write that lands between
+        the `export` command's own early check and this call is still caught.
+        The result's `discarded` counts what a `discard_local` import destroyed."""
         bid = board_id or board["id"]
+        lost = self.local_changes(bid, {c["id"] for c in cards})
+        if (lost["localOnly"] or lost["modified"]) and not discard_local:
+            raise LocalChangesError(lost)
         # Preserve any local-only per-list `sort` set on a prior import of this
         # board — a Trello re-pull has no `sort` field and would otherwise reset
         # every column back to manual, silently losing local state.
@@ -1010,6 +1091,8 @@ class LocalBackend(Backend):
             "labels": len(labels),
             "cards": len(cards),
             "comments": n_comments,
+            "discarded": {"localOnly": len(lost["localOnly"]),
+                          "modified": len(lost["modified"])},
         }
 
     # ── Lists ────────────────────────────────────────────────────────

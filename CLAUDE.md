@@ -15,7 +15,7 @@ Compact Trello CLI (`trello`) that wraps the Trello REST API with concise output
 Card work follows `~/.claude/CONTRIBUTING.md` end to end, starting with claiming the card before any code. TrelloCLI specifics:
 
 - Board `6a353ffc` on the local backend: every board command needs `--backend local` (or `TRELLO_BACKEND=local`). Lists: To Do / Doing / Done. Pick up with `trello --backend local --board 6a353ffc grab --from "To Do" --to "Doing"` (truly atomic on the local backend, no claim wait).
-- The board lives in the local store at the configured `local_root` (currently `C:\Users\coami\Dropbox\Programming\FakeTrelloData`; see `~/.trello-cli.json`), which syncs across machines via Dropbox. It was exported with ids preserved from https://trello.com/b/oa692YwN, which is now only a stale snapshot: local edits do not sync back to it. Do not re-pull it into the store: `export --to local` overwrites the board in place and prunes every card file that is not in the Trello snapshot.
+- The board lives in the local store at the configured `local_root` (currently `C:\Users\coami\Dropbox\Programming\FakeTrelloData`; see `~/.trello-cli.json`), which syncs across machines via Dropbox. It was exported with ids preserved from https://trello.com/b/oa692YwN, which is now only a stale snapshot: local edits do not sync back to it. Do not re-pull it into the store: `export --to local` refuses because the board has local work, and `--discard-local` would replace the board with that snapshot, deleting every card created here since.
 - Default branch `master`; solo private GitHub repo.
 - Worktrees: `.trees/wt<k>` (fixed slots `wt1`..`wt8`, gitignored). Bootstrap before running anything: `python -m venv .venv`, then `.venv/Scripts/python.exe -m pip install -e ".[dev]"`.
 

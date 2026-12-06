@@ -22,7 +22,7 @@ Trello has no native per-list sort, so it's **local-only** — the Trello backen
 
 ### Import and maintenance
 
-Also `import_board(...)` — local-only (not on the ABC), the target of `trello export`: writes a source backend's Trello-shaped board/lists/labels/cards into the store, preserving ids and pruning cards deleted upstream (plus their attachment blob dirs). Two more local-only methods back maintenance: `gc(...)` (the `local gc` sweep: orphaned attachment dirs/files, optional `activity.log` trim) and `delete_board(...)` (the `local rm` board-folder delete), both report-then-delete so the command can offer a dry run.
+Also `import_board(...)` — local-only (not on the ABC), the target of `trello export`: writes a source backend's Trello-shaped board/lists/labels/cards into the store, preserving ids and pruning cards deleted upstream (plus their attachment blob dirs). Before it writes, `local_changes` reads the board's `activity.log` for cards touched since its last `importBoard` entry, and `import_board` raises `LocalChangesError` rather than delete or overwrite them unless called with `discard_local=True` (the guard behind `export --discard-local`; see [cli.md](cli.md)). Two more local-only methods back maintenance: `gc(...)` (the `local gc` sweep: orphaned attachment dirs/files, optional `activity.log` trim) and `delete_board(...)` (the `local rm` board-folder delete), both report-then-delete so the command can offer a dry run.
 
 ### Search
 
