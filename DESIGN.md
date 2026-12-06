@@ -278,6 +278,8 @@ The question the guard has to answer is which cards hold local work, and the **a
 
 The check runs twice: once in `export` before the attachment blobs download, so a refusal costs one snapshot read, and again inside `import_board` under the store lock, so a write landing in between is still caught. A fork is never checked, since its fresh board id has nothing to overwrite.
 
+The guard covers **cards only**. Lists, labels and the board's name and closed state are still replaced by the source's without a check: the log does record local changes to them, but the same rule would refuse on every list archived or label deleted at the source (the snapshot has open lists only), which is the reflex-teaching false positive the card rule avoids. What a card holds is the work worth a refusal; a card in a locally made list is caught as local work on its own.
+
 ### `export --to trello` (reverse import) — create-new-each-time
 
 The reverse pushes the local store *up* to Trello. The asymmetry vs `--to local`:

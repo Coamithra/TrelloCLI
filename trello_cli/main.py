@@ -3032,7 +3032,8 @@ def _local_changes_message(report: dict) -> str:
         out += listing(changed)
     out.append(
         "To keep this work, don't re-export onto this board. For a fresh copy of "
-        "the source next to it, run: export --to local --fork --name <new name>\n"
+        "the source next to it, re-run the same command with "
+        "--fork --name <new name>.\n"
         "To replace the local board with the source and lose the work above, "
         "re-run the same command with --discard-local."
     )

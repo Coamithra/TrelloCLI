@@ -45,7 +45,7 @@ that you never mention ids again.
 
 > "can you move this board into a local trello project? the CLI has an export function for that, right?"
 
-Migrating an existing Trello board into the local file store — `trello export --to local` pulls it in with ids preserved, so it's also a repeatable refresh, and it refuses to refresh over a local copy you have since worked on.
+Migrating an existing Trello board into the local file store — `trello export --to local` pulls it in with ids preserved, so it's also a repeatable refresh, and it refuses to refresh over cards you have since created or changed in the local copy.
 
 ### Picking up work
 
@@ -207,7 +207,7 @@ trello board restore               Restore (unarchive) the --board board
 trello labels                      Show board labels
 trello members                     Show board members
 trello activity [n]                Show recent activity
-trello export [--to local] [--no-attachments]  Pull --board into the local file
+trello export [--to local] [--no-attachments] [--discard-local]  Pull --board into the local file
                                    store (source backend = --backend, default
                                    trello; uploaded blobs downloaded by default).
                                    Refuses to overwrite local work on the copy;
@@ -392,8 +392,7 @@ trello local rm <board> --yes    # delete it
 
 ### Pulling a Trello board into files
 
-`trello --board <board> export` snapshots a board from the selected `--backend` (default Trello)
-into the local file store — lists, cards (description, due, position, labels, closed state), comments, checklists, and attachments — under `<local-root>/<boardId>/`. Source ids are preserved, so re-running `export` is an idempotent refresh (cards deleted upstream are pruned from the snapshot), until the local copy has work of its own (see below). Then browse it offline with `--backend local`, or render it in the web app:
+`trello --board <board> export` snapshots a board from the selected `--backend` (default Trello) into the local file store — lists, cards (description, due, position, labels, closed state), comments, checklists, and attachments — under `<local-root>/<boardId>/`. Source ids are preserved, so re-running `export` is an idempotent refresh (cards deleted upstream are pruned from the snapshot), until the local copy has work of its own (see below). Then browse it offline with `--backend local`, or render it in the web app:
 
 ```bash
 trello --board "My Board" export                 # Trello -> local files (+ blobs)
@@ -411,7 +410,7 @@ open lists are pulled (the API exposes open lists only).
 
 #### Re-exporting onto a board you have worked on locally
 
-A re-export overwrites the local board in place: it deletes every card the source no longer has and replaces every other card with the source's version. Once the local copy has been worked on, that would destroy the work, so `export` checks first and refuses, listing what would be lost. Local work is any card created, edited, commented on or otherwise changed in the local store since the board's last export, as recorded in the board's `activity.log`. A card deleted at the source and never touched locally is still pruned without asking, so a pure mirror keeps refreshing.
+A re-export overwrites the local board in place: it deletes every card the source no longer has and replaces every other card with the source's version. Once the local copy has been worked on, that would destroy the work, so `export` checks first and refuses, listing what would be lost. Local work is any card created, edited, commented on or otherwise changed in the local store since the board's last export, as recorded in the board's `activity.log`. A card deleted at the source and never touched locally is still pruned without asking, so a pure mirror keeps refreshing. The guard covers cards only: lists, labels and the board's own name and state are replaced by the source's without a check, so a list or label made locally and its renames are lost, though any card in such a list is caught as local work.
 
 ```bash
 trello --board "My Board" export                    # refuses: N card(s) exist only in the local store ...
