@@ -1,0 +1,19 @@
+# Trello and http backends
+
+The two remote backends behind the `Backend` ABC (`trello_cli/backends/base.py`, see [ARCHITECTURE.md](ARCHITECTURE.md)). The local file store has its own doc, [local-store.md](local-store.md). Why search mirrors Trello's semantics instead of inventing its own is argued in [DESIGN.md](../DESIGN.md) ("`search` — native on Trello, a documented approximation locally"), and the hosted-server design in its "HTTP backend" section.
+
+## Trello REST backend
+
+`trello.py` — `TrelloBackend`, the httpx client over the Trello REST API (requests only the fields each command needs). Trello has no atomic move-and-return, so `grab_top_card` **fakes** the claim handshake (CONTRIBUTING.md style): grab the top card, post a `I am doing this now — claim <id>` comment, wait a randomized 10-30s, then let the *earliest* in-window claim win — rollback (retract the comment + return the card to the source list) happens only for failures/interrupts *before* adjudication; after it, a loss just retracts its own comment and retries the next card (the winner owns the card) and a win is never undone (`_won_claim`/`_parse_dt` + the `_GRAB_*` tunables; the algorithm mirrors CONTRIBUTING.md's known-good handshake but is **not** verified against live Trello).
+
+### Claim comments
+
+**The winner's claim comment is never retracted** - deleting it would let a competitor still inside its own wait see no earlier claim and declare a second win - so it lingers on the card forever, and two things stop a later reader mistaking it for someone else's hold: the win path tags the returned card with the transient key **`claimId`** (the id it posted; `cmd_grab` prints it as `Claim: <id>`), and `_claim_text` appends a self-describing paragraph after the id saying it is `grab` bookkeeping, that the real claim is the card sitting in the in-progress list, and that a claim older than `_GRAB_CLAIM_WINDOW` settles nothing. `_CLAIM_MARKER` + the id are the adjudication key and must stay byte-identical (`_parse_claim` = marker prefix + FIRST whitespace token), so anything appended **after** the id is free and old/new builds interoperate both ways
+
+### Search
+
+**`search_cards`** forwards to native `GET /1/search` with the query **verbatim**, so Trello's own operators work as documented and are never reimplemented here (a cross-board search simply omits `idBoards`, the endpoint's own default, and `idBoard` is in `card_fields` unconditionally so a hit is always attributable); `list_id`/`include_closed` are applied as *post-filters* because probing showed `is:archived` returning open cards (`cards_limit` is raised to `_SEARCH_LIMIT` — the API's own default of 10 turns "find my card" into a silent miss). It **refuses** `--substring` / the per-term `substring:`/`partial:`/`word:` operators (`_GRANULARITY_OP_RE`) rather than degrading to a word match, since a plausible-looking wrong result is the worst thing to hand an agent.
+
+## http backend
+
+`http.py` — `HttpBackend`, the CLI on a **hosted trellno server** (`trello serve` running remotely — see `deploy/`): implements the full ABC over the web API, so every command works from any machine that can reach the server, with the server's store as the single source of truth. Nearly every op rides `POST /api/rpc` (the ABC serialized as `{op, args, kwargs}` — mechanical, can't drift); the two client-file ops are the exception (`add_attachment_file` → the multipart upload route, reading the created attachment from the response's transient `_attachment` key; `download_attachment` → `GET /api/blob` for store-relative urls, direct fetch for external ones). Non-2xx responses become `SystemExit(detail)` so remote errors read like native CLI errors (and `_resolve_*`'s "not found" matching keeps working); auth is `Authorization: Bearer` from `configure-http`/`TRELLO_SERVER_TOKEN`. **`grab` over http is truly atomic cross-machine** — the claim runs under the *server's* store lock
