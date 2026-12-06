@@ -3,7 +3,7 @@
 This is the original `api.py` httpx client, moved behind the Backend ABC. The
 public `api.py` is now a thin facade forwarding to whichever backend
 `get_backend()` selects — either this `TrelloBackend` or the self-hosted
-`LocalBackend` file store (see `local.py` / CLAUDE.md). Both return the same
+`LocalBackend` file store (see `local.py` / docs/local-store.md). Both return the same
 Trello-shaped dicts. See DESIGN.md.
 """
 
@@ -30,7 +30,7 @@ BASE = "https://api.trello.com/1"
 # adjudication key — every claim comment, ours or a rival's, is matched on this
 # exact prefix, so it must never change. Anything appended AFTER the id is free
 # (see `_claim_text`). NOTE: this handshake is NOT verified against live Trello
-# (no creds here); it mirrors CONTRIBUTING.md's known-good algorithm. See CLAUDE.md.
+# (no creds here); it mirrors CONTRIBUTING.md's known-good algorithm. See docs/backends.md.
 _CLAIM_MARKER = "I am doing this now — claim "
 _GRAB_WAIT_RANGE = (10.0, 30.0)   # randomized blocking wait, seconds
 _GRAB_CLAIM_WINDOW = timedelta(seconds=60)  # ignore claims older than this (stale)
