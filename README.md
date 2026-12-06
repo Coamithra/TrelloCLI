@@ -45,8 +45,7 @@ that you never mention ids again.
 
 > "can you move this board into a local trello project? the CLI has an export function for that, right?"
 
-Migrating an existing Trello board into the local file store — `trello export --to local`
-pulls it in with ids preserved, so it's also a repeatable refresh.
+Migrating an existing Trello board into the local file store — `trello export --to local` pulls it in with ids preserved, so it's also a repeatable refresh, and it refuses to refresh over a local copy you have since worked on.
 
 ### Picking up work
 
@@ -210,7 +209,9 @@ trello members                     Show board members
 trello activity [n]                Show recent activity
 trello export [--to local] [--no-attachments]  Pull --board into the local file
                                    store (source backend = --backend, default
-                                   trello; uploaded blobs downloaded by default)
+                                   trello; uploaded blobs downloaded by default).
+                                   Refuses to overwrite local work on the copy;
+                                   --discard-local overwrites it anyway
 trello export --fork [--name <name>]  Same pull, but under a NEW board id, so the
                                    copy is a separate board instead of the
                                    source's mirror (permanent; --to local only)
@@ -392,10 +393,7 @@ trello local rm <board> --yes    # delete it
 ### Pulling a Trello board into files
 
 `trello --board <board> export` snapshots a board from the selected `--backend` (default Trello)
-into the local file store — lists, cards (description, due, position, labels, closed state),
-comments, checklists, and attachments — under `<local-root>/<boardId>/`. Source ids are
-preserved, so re-running `export` is an idempotent refresh (cards deleted upstream are pruned from
-the snapshot). Then browse it offline with `--backend local`, or render it in the web app:
+into the local file store — lists, cards (description, due, position, labels, closed state), comments, checklists, and attachments — under `<local-root>/<boardId>/`. Source ids are preserved, so re-running `export` is an idempotent refresh (cards deleted upstream are pruned from the snapshot), until the local copy has work of its own (see below). Then browse it offline with `--backend local`, or render it in the web app:
 
 ```bash
 trello --board "My Board" export                 # Trello -> local files (+ blobs)
@@ -410,6 +408,18 @@ and the stored URL is rewritten root-relative, so the snapshot is usable offline
 Already-downloaded blobs are reused on re-export, and a per-blob download failure is non-fatal —
 it warns and keeps the remote URL. URL attachments are already portable and exported as-is. Only
 open lists are pulled (the API exposes open lists only).
+
+#### Re-exporting onto a board you have worked on locally
+
+A re-export overwrites the local board in place: it deletes every card the source no longer has and replaces every other card with the source's version. Once the local copy has been worked on, that would destroy the work, so `export` checks first and refuses, listing what would be lost. Local work is any card created, edited, commented on or otherwise changed in the local store since the board's last export, as recorded in the board's `activity.log`. A card deleted at the source and never touched locally is still pruned without asking, so a pure mirror keeps refreshing.
+
+```bash
+trello --board "My Board" export                    # refuses: N card(s) exist only in the local store ...
+trello --board "My Board" export --fork --name "My Board (Trello)"  # keep the local board, pull the source next to it
+trello --board "My Board" export --discard-local    # replace the local board with the source, losing that work
+```
+
+If the board's log holds no record of an earlier export (a log that `local gc --activity-keep` trimmed past it, for one), every card the source lacks counts as local work. `--discard-local` applies to `--to local` without `--fork` only: a fork lands on a new board and `--to trello` creates one, so neither overwrites anything.
 
 #### Forking instead of mirroring — `--fork`
 

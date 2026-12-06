@@ -233,7 +233,9 @@ Data:
          [--no-attachments]     trello) into the local file store, preserving ids.
                                 Uploaded attachment blobs are downloaded by default
                                 (--no-attachments skips). Browse it with --backend
-                                local, or `serve` it.
+                                local, or `serve` it. Re-running refreshes the
+                                same board, and refuses if it has local work
+                                (`export --help` for --fork / --discard-local).
   export --to trello            Push a local --board up to Trello as a brand-new
          [--name <name>]        board (source must be --backend local). Re-creates
          [--no-attachments]     lists/labels/cards/comments/checklists/attachments
@@ -2860,15 +2862,20 @@ def _push_board_to_trello(dest, source_root: str, board: dict, lists: list[dict]
 
 _EXPORT_USAGE = (
     "Usage: trello --board <board> export [--to local|trello] "
-    "[--fork] [--name <name>] [--no-attachments]\n"
+    "[--fork] [--name <name>] [--no-attachments] [--discard-local]\n"
     "  --to local  (default): pull the board into the local file store "
     "(source = --backend, default trello). Ids are preserved, so re-running it "
-    "refreshes the same board in place.\n"
+    "refreshes the same board in place: cards deleted at the source are deleted "
+    "here too. If the local copy has been worked on since its last export (cards "
+    "created or edited in the local store), the export refuses and lists them.\n"
     "  --to trello: push a local board up to Trello as a new board "
     "(source must be --backend local).\n"
     "  --fork (--to local only): give the copy NEW ids, so it becomes a separate "
     "board instead of the source's mirror. Permanent: no later export tracks a "
-    "forked board, and forking twice makes two boards. Pair with --name."
+    "forked board, and forking twice makes two boards. Pair with --name.\n"
+    "  --discard-local (--to local only): replace the local board with the "
+    "source anyway, deleting its local-only cards and overwriting its local "
+    "edits. To keep that work and still get the source, use --fork instead."
 )
 
 
@@ -2882,7 +2889,7 @@ def cmd_export(args: list[str]) -> None:
         print(_EXPORT_USAGE)
         return
     positional, flags = _parse_flags(
-        args, bool_flags=("--no-attachments", "--fork"),
+        args, bool_flags=("--no-attachments", "--fork", "--discard-local"),
         value_flags=("--to", "--name"),
     )
     if positional:
@@ -2980,8 +2987,68 @@ def _export_name(flags: dict) -> str:
     return raw
 
 
+_LOCAL_CHANGES_SHOWN = 10
+
+
+def _local_changes_message(report: dict) -> str:
+    """The refusal an `export --to local` gives when the destination board holds
+    local work (`LocalBackend.local_changes`). It is the only documentation an
+    agent reads at that moment, so it names what would be lost, card by card up
+    to a cap, and both ways forward with their exact flags."""
+    board = report["board"]
+    out = [
+        f"Refusing to export: the local board '{board['name']}' "
+        f"({short_id(board['id'])}) has local work that is not in the source, and "
+        "export --to local overwrites the board in place."
+    ]
+    if report["since"] is None:
+        out.append("  (The local store has no record of an earlier export of this "
+                   "board, so every card the source lacks counts as local.)")
+
+    def listing(cards: list[dict]) -> list[str]:
+        rows = [f"    {short_id(c['id'])}  {truncate(c['name'], 60)}"
+                + ("  [archived]" if c.get("closed") else "")
+                for c in cards[:_LOCAL_CHANGES_SHOWN]]
+        if len(cards) > _LOCAL_CHANGES_SHOWN:
+            rows.append(f"    ... and {len(cards) - _LOCAL_CHANGES_SHOWN} more")
+        return rows
+
+    only = report["localOnly"]
+    if only:
+        extras = [f"{n} {what}" for n, what in (
+            (sum(c["comments"] for c in only), "comment(s)"),
+            (sum(c["checkItems"] for c in only), "checklist item(s)"),
+            (sum(c["attachments"] for c in only), "attachment(s)"),
+        ) if n]
+        with_extras = f", with {', '.join(extras)}" if extras else ""
+        out.append(f"  {len(only)} card(s) exist only in the local store and "
+                   f"would be deleted{with_extras}:")
+        out += listing(only)
+    changed = report["modified"]
+    if changed:
+        out.append(f"  {len(changed)} card(s) were changed in the local store "
+                   "since the last export and would be overwritten with the "
+                   "source's version (local comments and edits lost):")
+        out += listing(changed)
+    out.append(
+        "To keep this work, don't re-export onto this board. For a fresh copy of "
+        "the source next to it, run: export --to local --fork --name <new name>\n"
+        "To replace the local board with the source and lose the work above, "
+        "re-run the same command with --discard-local."
+    )
+    return "\n".join(out)
+
+
 def _export_to_local(flags: dict) -> None:
     fork = bool(flags.get("--fork"))
+    discard_local = bool(flags.get("--discard-local"))
+    if fork and discard_local:
+        # A fork lands on a fresh board id, so there is never anything to
+        # discard; accepting the flag would suggest it changed something.
+        raise SystemExit(
+            "--discard-local has no effect with --fork: a fork lands on a new "
+            "board, so no local board is overwritten. Drop --discard-local."
+        )
     # Validate the flags before touching the network: a bad --name should say so,
     # not surface as whatever the first real step happens to complain about.
     name = _export_name(flags)
@@ -3021,6 +3088,13 @@ def _export_to_local(flags: dict) -> None:
         # Before the attachment step: blob dirs are keyed by CARD id and blob
         # filenames by ATTACHMENT id, both of which change here.
         lists, labels, cards = _fork_snapshot(lists, labels, cards, new_id)
+    elif not discard_local:
+        # Refuse before downloading any blob, so a refusal costs one snapshot
+        # read rather than the whole export. import_board checks again under
+        # the store lock, for a write that lands in between.
+        lost = backend.local_changes(dest_id, {c["id"] for c in cards})
+        if lost["localOnly"] or lost["modified"]:
+            raise SystemExit(_local_changes_message(lost))
     if name:
         board = {**board, "name": name}
     if flags.get("--no-attachments"):
@@ -3042,7 +3116,13 @@ def _export_to_local(flags: dict) -> None:
         # (local) urls.
         blobs = _export_attachment_blobs(backend, dest_id, cards,
                                          fetch_relative=fork)
-    result = backend.import_board(board, lists, labels, cards, board_id=dest_id)
+    from .backends.local import LocalChangesError
+
+    try:
+        result = backend.import_board(board, lists, labels, cards,
+                                      board_id=dest_id, discard_local=discard_local)
+    except LocalChangesError as e:
+        raise SystemExit(_local_changes_message(e.report)) from None
     # Stable JSON shape: always present, zeroed when --no-attachments skipped it.
     result["attachments"] = blobs or {"downloaded": 0, "skipped": 0, "failed": 0}
     result["forked"] = fork
@@ -3062,6 +3142,10 @@ def _export_to_local(flags: dict) -> None:
             f"  new board id — not a mirror of {short_id(board_id)}: no later export "
             "tracks this copy, and forking again makes another board."
         )
+    gone = result["discarded"]
+    if gone["localOnly"] or gone["modified"]:
+        print(f"  discarded local work: {gone['localOnly']} local-only card(s) "
+              f"deleted, {gone['modified']} locally edited card(s) overwritten")
     if blobs and (blobs["downloaded"] or blobs["skipped"] or blobs["failed"]):
         parts = [f"{blobs['downloaded']} downloaded"]
         if blobs["skipped"]:
@@ -3072,6 +3156,11 @@ def _export_to_local(flags: dict) -> None:
 
 
 def _export_to_trello(flags: dict) -> None:
+    if flags.get("--discard-local"):
+        raise SystemExit(
+            "--discard-local applies to export --to local. export --to trello "
+            "creates a new Trello board every run, so it never overwrites one."
+        )
     if flags.get("--fork"):
         # Not a silent no-op: Trello mints its own ids, so this direction is
         # *already* create-new-each-time — --fork would read as if the default

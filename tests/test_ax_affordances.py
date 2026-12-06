@@ -673,3 +673,38 @@ def test_card_ls_comments_json_gives_each_card_its_thread(board, capsys, monkeyp
     got = {c["name"]: c for c in json.loads(capsys.readouterr().out)}
     assert [c["data"]["text"] for c in got["Fix login bug"]["comments"]] == ["RULED: Safari only."]
     assert got["Migrate database"]["comments"] == []
+
+
+# ── export --to local: an agent re-pulling a board must not wipe local work ──
+#
+# Agents follow help text literally, and a mirror re-export used to prune every
+# locally created card without a word. The refusal is the documentation at that
+# moment: it must say what would be lost and give both ways forward by flag.
+
+def test_export_help_documents_the_local_work_guard(capsys):
+    main.cmd_export(["--help"])
+    out = capsys.readouterr().out
+    assert "--discard-local" in out and "refuses" in out
+
+
+def test_export_refusal_names_the_card_and_both_ways_forward(store_root, monkeypatch):
+    from trello_cli.backends.local import LocalBackend
+
+    be = LocalBackend(store_root)
+    b = be.create_board("Moved off Trello")
+    todo = be.get_lists(b["id"])[0]
+    be.create_card(todo["id"], "Written after the move")
+    config.set_backend_override("trello")
+    config.set_local_root_override(store_root)
+    monkeypatch.setattr(main, "_require_board", lambda: b["id"])
+    snapshot = ({"id": b["id"], "name": "Moved off Trello"},
+                [{"id": todo["id"], "name": "To Do", "pos": 1}], [], [])
+    monkeypatch.setattr(main, "_gather_board", lambda _bid: snapshot)
+
+    with pytest.raises(SystemExit) as e:
+        main.cmd_export([])
+    msg = str(e.value)
+    assert "Written after the move" in msg
+    assert "would be deleted" in msg
+    assert "--discard-local" in msg            # the way to proceed anyway
+    assert "--fork" in msg                     # the way to keep both
